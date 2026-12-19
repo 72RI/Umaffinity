@@ -84,7 +84,10 @@ function normalizeBasePath(base: string): string {
 function normalizeSiteOrigin(raw?: string): string {
   const candidate = (raw || "").trim();
   if (!candidate) return "https://umaffinity.sumire.dev";
-  return candidate.replace(/\/+$/, "");
+  const withScheme = /^https?:\/\//i.test(candidate)
+    ? candidate
+    : `https://${candidate}`;
+  return withScheme.replace(/\/+$/, "");
 }
 
 function loadLocaleSeoText(
