@@ -2,11 +2,12 @@
 
 import { CompatibilitySearcher } from "./searcher";
 import type {
-  AssignmentTuple,
+  DeepScoreBreakdown,
   G1RaceMap,
   ScoreBreakdown,
   SearchPuzzlePathOptions,
   SearchResult,
+  TreeNodeId,
 } from "./types";
 import type { EngineWorkerRequest, EngineWorkerResponse } from "./worker";
 
@@ -18,7 +19,9 @@ type EngineWorkerRequestPayload =
   | Omit<Extract<EngineWorkerRequest, { type: "setUseRaceBonus" }>, "id">
   | Omit<Extract<EngineWorkerRequest, { type: "setExcluded" }>, "id">
   | Omit<Extract<EngineWorkerRequest, { type: "search" }>, "id">
-  | Omit<Extract<EngineWorkerRequest, { type: "breakdown" }>, "id">;
+  | Omit<Extract<EngineWorkerRequest, { type: "breakdown" }>, "id">
+  | Omit<Extract<EngineWorkerRequest, { type: "deepBreakdown" }>, "id">
+  | Omit<Extract<EngineWorkerRequest, { type: "evaluateBoard" }>, "id">;
 
 interface PendingRequest {
   resolve: (res: EngineWorkerSuccessResponse) => void;
@@ -27,6 +30,8 @@ interface PendingRequest {
 
 export interface SearchResponse {
   results: SearchResult[];
+  /** Individual depth-2 subtree scores parallel to results[] */
+  subtreeScores: number[][];
   elapsedMs: number;
 }
 
@@ -191,16 +196,26 @@ export class EngineClient {
   async search(options: SearchPuzzlePathOptions): Promise<SearchResponse> {
     if (this.worker) {
       const res = await this.send({ type: "search", options });
-      return { results: res.results, elapsedMs: res.elapsedMs };
+      return {
+        results: res.results,
+        subtreeScores:
+          res.subtreeScores ??
+          res.results.map((r) => [r.score]),
+        elapsedMs: res.elapsedMs,
+      };
     }
     if (!this.directSearcher) throw new Error("Engine not initialized.");
     const t0 = performance.now();
     const results = this.directSearcher.searchPuzzlePath(options);
-    return { results, elapsedMs: performance.now() - t0 };
+    const elapsedMs = performance.now() - t0;
+    const subtreeScores = results.map((r) =>
+      this.directSearcher!.calculateSubtreeScores(r.assignment, options.useRaceBonus),
+    );
+    return { results, subtreeScores, elapsedMs };
   }
 
   async breakdown(
-    assignment: AssignmentTuple,
+    assignment: readonly string[],
     useRaceBonus?: boolean,
   ): Promise<ScoreBreakdown> {
     if (this.worker) {
@@ -209,6 +224,40 @@ export class EngineClient {
     }
     if (!this.directSearcher) throw new Error("Engine not initialized.");
     return this.directSearcher.calculateTreeBreakdown(assignment, useRaceBonus);
+  }
+
+  async deepBreakdown(
+    assignment: readonly string[],
+    useRaceBonus?: boolean,
+  ): Promise<DeepScoreBreakdown> {
+    if (this.worker) {
+      const res = await this.send({ type: "deepBreakdown", assignment, useRaceBonus });
+      return res.breakdown;
+    }
+    if (!this.directSearcher) throw new Error("Engine not initialized.");
+    return this.directSearcher.calculateDeepTreeBreakdown(assignment, useRaceBonus);
+  }
+
+  async evaluateBoard(
+    depth: number,
+    fixedNodes: Partial<Record<TreeNodeId, string>>,
+    useRaceBonus?: boolean,
+  ): Promise<Record<number, number>> {
+    if (this.worker) {
+      const res = await this.send({
+        type: "evaluateBoard",
+        depth,
+        fixedNodes,
+        useRaceBonus,
+      });
+      return res.scores;
+    }
+    if (!this.directSearcher) throw new Error("Engine not initialized.");
+    return this.directSearcher.evaluatePartialTreeSubtrees(
+      depth,
+      fixedNodes,
+      useRaceBonus,
+    );
   }
 
   /**

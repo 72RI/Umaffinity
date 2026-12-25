@@ -10,8 +10,8 @@ import {
   getLocaleFromPathname,
   isSupportedLocale,
   LOCALE_HTML_LANG,
+  type HelpDocId,
   type HelpPageDoc,
-  type HelpPageId,
   type LocaleCode,
   type TranslationNoticeDoc,
 } from "../i18n";
@@ -20,15 +20,18 @@ import {
   type AppSnapshot,
   type ThemeMode,
 } from "../store";
+import {
+  consumeExtendLocaleHandoff,
+  detectAppMode,
+  getAppBasePath,
+  isExtendPathname,
+  type AppMode,
+} from "./appMode";
 
-function getAppBasePath(): string {
-  const raw = import.meta.env?.BASE_URL ?? "/";
-  if (!raw || raw === "." || raw === "./") return "/";
-  const withLead = raw.startsWith("/") ? raw : `/${raw}`;
-  return withLead.endsWith("/") ? withLead : `${withLead}/`;
-}
-
-function detectInitialUrlLocale(): LocaleCode | null {
+function detectInitialUrlLocale(appMode: AppMode): LocaleCode | null {
+  if (appMode === "extend") {
+    return consumeExtendLocaleHandoff();
+  }
   if (typeof window !== "undefined") {
     const fromPath = getLocaleFromPathname(
       window.location.pathname,
@@ -98,7 +101,8 @@ export type ActiveDialogState =
     };
 
 class ReactiveAppBridge {
-  private readonly initialUrlLocale = detectInitialUrlLocale();
+  readonly appMode: AppMode = detectAppMode(getAppBasePath());
+  private readonly initialUrlLocale = detectInitialUrlLocale(this.appMode);
   readonly controller = new AppController({
     baseDataUrl: `${getAppBasePath()}data`,
     initialLocale: this.initialUrlLocale ?? detectBrowserLocale(),
@@ -126,8 +130,14 @@ class ReactiveAppBridge {
       }
       this.applyThemeToDocument(next.settings.theme);
       this.syncDocumentMetadata(next.locale);
-      // If already on a localized subpath (e.g. /ja/) and locale changed (e.g. via backup import), keep URL in sync
-      if (next.initialized && typeof window !== "undefined") {
+      // If already on a localized subpath (e.g. /ja/) and locale changed (e.g. via backup import), keep URL in sync.
+      // Never rewrite /extend/ URLs to /{locale}/.
+      if (
+        this.appMode !== "extend" &&
+        next.initialized &&
+        typeof window !== "undefined" &&
+        !isExtendPathname(window.location.pathname, getAppBasePath())
+      ) {
         const pathLocale = getLocaleFromPathname(
           window.location.pathname,
           getAppBasePath(),
@@ -211,7 +221,7 @@ class ReactiveAppBridge {
     return this.controller.i18n.formatError(err);
   }
 
-  getHelpPage(pageId: HelpPageId): HelpPageDoc {
+  getHelpPage(pageId: HelpDocId): HelpPageDoc {
     void this.snap.locale;
     return this.controller.i18n.getHelpPage(pageId);
   }
@@ -375,7 +385,9 @@ class ReactiveAppBridge {
   }
 
   private syncUrlToLocale(locale: LocaleCode): void {
+    if (this.appMode === "extend") return;
     if (typeof window === "undefined" || !window.history?.replaceState) return;
+    if (isExtendPathname(window.location.pathname, getAppBasePath())) return;
     try {
       const targetPath = buildLocalePathname(locale, getAppBasePath());
       const nextUrl = `${targetPath}${window.location.search}${window.location.hash}`;

@@ -28,6 +28,8 @@ export interface LocaleOverridePayload {
 
 export type HelpPageId = "search" | "profiles" | "g1";
 
+export type HelpDocId = HelpPageId | "searchExtended";
+
 export type HelpModalTabId = HelpPageId | "translation";
 
 export interface TranslationNoticeDoc {
@@ -61,4 +63,4 @@ export interface HelpPageDoc {
   sections: HelpSection[];
 }
 
-export type HelpLocaleBundle = Record<HelpPageId, HelpPageDoc>;
+export type HelpLocaleBundle = Record<HelpDocId, HelpPageDoc>;

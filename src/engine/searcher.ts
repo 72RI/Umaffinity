@@ -12,10 +12,19 @@ import {
   type CompactBitMaskSet,
   type WeightDeltaMask,
 } from "./bitset";
+import { solveDeepTreePuzzle } from "./deepSearcher";
 import { MinHeap, TripletMinHeap } from "./heap";
 import { parseSourceKt } from "./parser";
+import {
+  extractSubtreeAssignment,
+  getDepthFromNodeCount,
+  getNodeDepth,
+  getSubtreeCountForDepth,
+  normalizeTreeDepth,
+} from "./puzzle";
 import type {
   AssignmentTuple,
+  DeepScoreBreakdown,
   G1RaceMap,
   RacePairDetail,
   ScoreBreakdown,
@@ -23,6 +32,8 @@ import type {
   SearchResult,
   SlotNodeId,
   SolveTreeOptions,
+  SubtreeBreakdownEntry,
+  TreeNodeId,
 } from "./types";
 
 interface BranchCandidate {
@@ -265,6 +276,8 @@ export class CompatibilitySearcher {
   private score2dTable: Uint16Array = new Uint16Array(0);
   /** Small LRU cache of v1Id -> flat n*n Uint16Array 3-character compatibility scores */
   private v13dCache: Map<number, Uint16Array> = new Map();
+  /** Lazy flat n*n*n Uint16Array for full 3-character scores (built on-demand for depth >= 3) */
+  private full3dTable: Uint16Array | null = null;
   /** Effective G1 race map (character -> set of G1 race names) */
   private g1RaceMap: Map<string, Set<string>> = new Map();
   /** Flat n*n Uint16Array for common G1 race bonus (+3 per common race) */
@@ -339,6 +352,7 @@ export class CompatibilitySearcher {
 
     this.build2dScoreTable();
     this.v13dCache.clear();
+    this.full3dTable = null;
     this.raceTableBuilt = false;
 
     // Re-filter excluded chars against updated roster
@@ -732,6 +746,131 @@ export class CompatibilitySearcher {
   }
 
   /**
+   * Lazily build and cache the full symmetric N*N*N 3-character compatibility score table
+   * indexed as (p * n + x) * n + y. Exploits 6-way symmetry (p < x < y).
+   */
+  private getFull3dTable(): Uint16Array {
+    if (this.full3dTable !== null) {
+      return this.full3dTable;
+    }
+
+    const n = this.characters.length;
+    const nn = n * n;
+    const table = new Uint16Array(n * nn);
+    const { masks, nonZero, wordsPerMask, deltas } = this.masks3;
+
+    const activeWordIdx: number[] = [];
+    const activePWord: number[] = [];
+
+    for (let p = 0; p < n - 2; p++) {
+      if (nonZero[p] === 0) continue;
+      const pOff = p * wordsPerMask;
+      activeWordIdx.length = 0;
+      activePWord.length = 0;
+      for (let w = 0; w < wordsPerMask; w++) {
+        const pw = masks[pOff + w];
+        if (pw !== 0) {
+          activeWordIdx.push(w);
+          activePWord.push(pw);
+        }
+      }
+      const awLen = activeWordIdx.length;
+      if (awLen === 0) continue;
+
+      const rem = n - p - 1;
+      const pMasks = new Uint32Array(rem * awLen);
+      const pHas = new Uint8Array(rem);
+      for (let idx = 0; idx < rem; idx++) {
+        const c = p + 1 + idx;
+        if (nonZero[c] === 0) continue;
+        const srcOff = c * wordsPerMask;
+        const dstOff = idx * awLen;
+        let any = 0;
+        for (let k = 0; k < awLen; k++) {
+          const m = masks[srcOff + activeWordIdx[k]] & activePWord[k];
+          pMasks[dstOff + k] = m;
+          any |= m;
+        }
+        if (any !== 0) pHas[idx] = 1;
+      }
+
+      const activeDeltas: WeightDeltaMask[] = [];
+      for (const d of deltas) {
+        const compact = new Uint32Array(awLen);
+        let any = 0;
+        for (let k = 0; k < awLen; k++) {
+          const mw = d.words[activeWordIdx[k]] & activePWord[k];
+          compact[k] = mw;
+          any |= mw;
+        }
+        if (any !== 0) {
+          activeDeltas.push({ delta: d.delta, words: compact });
+        }
+      }
+
+      const nD = activeDeltas.length;
+      const pSlice = p * nn;
+
+      for (let i = 0; i < rem - 1; i++) {
+        if (pHas[i] === 0) continue;
+        const x = p + 1 + i;
+        const offI = i * awLen;
+        const xSlice = x * nn;
+        const pxOff = pSlice + x * n;
+        const xpOff = xSlice + p * n;
+
+        for (let j = i + 1; j < rem; j++) {
+          if (pHas[j] === 0) continue;
+          const offJ = j * awLen;
+          let s = 0;
+          if (nD === 0) {
+            for (let k = 0; k < awLen; k++) {
+              const m = pMasks[offI + k] & pMasks[offJ + k];
+              if (m !== 0) s += popcnt32(m);
+            }
+          } else if (nD === 1) {
+            const d0 = activeDeltas[0].delta;
+            const w0 = activeDeltas[0].words;
+            for (let k = 0; k < awLen; k++) {
+              const m = pMasks[offI + k] & pMasks[offJ + k];
+              if (m !== 0) {
+                s += popcnt32(m);
+                const sub = m & w0[k];
+                if (sub !== 0) s += d0 * popcnt32(sub);
+              }
+            }
+          } else {
+            for (let k = 0; k < awLen; k++) {
+              const m = pMasks[offI + k] & pMasks[offJ + k];
+              if (m !== 0) {
+                s += popcnt32(m);
+                for (let d = 0; d < nD; d++) {
+                  const sub = m & activeDeltas[d].words[k];
+                  if (sub !== 0) s += activeDeltas[d].delta * popcnt32(sub);
+                }
+              }
+            }
+          }
+
+          if (s > 0) {
+            const y = p + 1 + j;
+            const ySlice = y * nn;
+            table[pxOff + y] = s;
+            table[pSlice + y * n + x] = s;
+            table[xpOff + y] = s;
+            table[xSlice + y * n + p] = s;
+            table[ySlice + p * n + x] = s;
+            table[ySlice + x * n + p] = s;
+          }
+        }
+      }
+    }
+
+    this.full3dTable = table;
+    return table;
+  }
+
+  /**
    * Compute common compatibility score for 1, 2, 3, or N characters.
    * Mirrors Python CompatibilitySearcher._common_elements_score().
    */
@@ -803,10 +942,10 @@ export class CompatibilitySearcher {
   }
 
   /**
-   * Compute full itemized breakdown for a 7-character inheritance tree.
+   * Compute full itemized breakdown for a 7-character depth-2 inheritance subtree.
    */
   calculateTreeBreakdown(
-    assignment: AssignmentTuple,
+    assignment: readonly string[],
     useRaceBonus: boolean = this.useRaceBonus,
   ): ScoreBreakdown {
     const [v1, v2, v3, v4, v5, v6, v7] = assignment;
@@ -859,6 +998,166 @@ export class CompatibilitySearcher {
       rightGrand4,
       racePairs,
     };
+  }
+
+  /**
+   * Fast computation of individual scores for all embedded depth-2 subtrees (u = 1 .. 2^(D-1)-1).
+   */
+  calculateSubtreeScores(
+    assignment: readonly string[],
+    useRaceBonus: boolean = this.useRaceBonus,
+  ): number[] {
+    const depth = getDepthFromNodeCount(assignment.length);
+    if (depth < 2) return [];
+    if (useRaceBonus) {
+      this.ensureRaceBonusTable();
+    }
+    const subtreeCount = getSubtreeCountForDepth(depth);
+    const scores = new Array<number>(subtreeCount);
+    const n = this.characters.length;
+    const c2i = this.charToIndex;
+    const s2d = this.score2dTable;
+    const rb = useRaceBonus ? this.raceBonusTable : null;
+    const full3d = depth >= 3 ? this.getFull3dTable() : null;
+
+    for (let u = 1; u <= subtreeCount; u++) {
+      const i1 = c2i.get(assignment[u - 1]);
+      const i2 = c2i.get(assignment[u * 2 - 1]);
+      const i3 = c2i.get(assignment[u * 2]);
+      const i4 = c2i.get(assignment[u * 4 - 1]);
+      const i5 = c2i.get(assignment[u * 4]);
+      const i6 = c2i.get(assignment[u * 4 + 1]);
+      const i7 = c2i.get(assignment[u * 4 + 2]);
+      if (
+        i1 === undefined ||
+        i2 === undefined ||
+        i3 === undefined ||
+        i4 === undefined ||
+        i5 === undefined ||
+        i6 === undefined ||
+        i7 === undefined
+      ) {
+        const tuple = extractSubtreeAssignment(assignment, u);
+        scores[u - 1] = this.calculateTreeBreakdown(tuple, useRaceBonus).total;
+        continue;
+      }
+
+      let score =
+        s2d[i1 * n + i2] + s2d[i1 * n + i3] + s2d[i2 * n + i3];
+      if (full3d !== null) {
+        const p1Base = (i1 * n + i2) * n;
+        const p2Base = (i1 * n + i3) * n;
+        score +=
+          full3d[p1Base + i4] +
+          full3d[p1Base + i5] +
+          full3d[p2Base + i6] +
+          full3d[p2Base + i7];
+      } else {
+        const c3 = this.getV13dTable(i1);
+        score +=
+          c3[i2 * n + i4] +
+          c3[i2 * n + i5] +
+          c3[i3 * n + i6] +
+          c3[i3 * n + i7];
+      }
+      if (rb !== null) {
+        score +=
+          rb[i2 * n + i3] +
+          rb[i2 * n + i4] +
+          rb[i2 * n + i5] +
+          rb[i3 * n + i6] +
+          rb[i3 * n + i7];
+      }
+      scores[u - 1] = score;
+    }
+    return scores;
+  }
+
+  /**
+   * Compute full itemized breakdowns for all embedded depth-2 subtrees of an arbitrary-depth tree.
+   */
+  calculateDeepTreeBreakdown(
+    assignment: readonly string[],
+    useRaceBonus: boolean = this.useRaceBonus,
+  ): DeepScoreBreakdown {
+    const depth = getDepthFromNodeCount(assignment.length);
+    if (depth < 2) {
+      throw new Error(`Invalid tree assignment length: ${assignment.length}`);
+    }
+    const subtreeCount = getSubtreeCountForDepth(depth);
+    const subtrees: SubtreeBreakdownEntry[] = new Array(subtreeCount);
+    let total = 0;
+    let baseCompatTotal = 0;
+    let raceBonusTotal = 0;
+
+    for (let u = 1; u <= subtreeCount; u++) {
+      const tuple = extractSubtreeAssignment(assignment, u);
+      const breakdown = this.calculateTreeBreakdown(tuple, useRaceBonus);
+      total += breakdown.total;
+      baseCompatTotal += breakdown.baseCompat;
+      raceBonusTotal += breakdown.raceBonusTotal;
+      subtrees[u - 1] = {
+        rootNodeId: u,
+        rootDepth: getNodeDepth(u),
+        assignment: tuple,
+        breakdown,
+      };
+    }
+
+    return {
+      depth,
+      total,
+      baseCompatTotal,
+      raceBonusTotal,
+      subtrees,
+    };
+  }
+
+  /**
+   * Evaluate live scores for every embedded depth-2 subtree whose 7 nodes are all populated
+   * and satisfy hard bloodline distinctness constraints.
+   */
+  evaluatePartialTreeSubtrees(
+    depth: number,
+    fixedNodes: Partial<Record<TreeNodeId, string>>,
+    useRaceBonus: boolean = this.useRaceBonus,
+  ): Record<number, number> {
+    const safeDepth = normalizeTreeDepth(depth);
+    const subtreeCount = getSubtreeCountForDepth(safeDepth);
+    if (useRaceBonus) {
+      this.ensureRaceBonusTable();
+    }
+    const out: Record<number, number> = {};
+    for (let u = 1; u <= subtreeCount; u++) {
+      const v1 = fixedNodes[u];
+      const v2 = fixedNodes[u * 2];
+      const v3 = fixedNodes[u * 2 + 1];
+      const v4 = fixedNodes[u * 4];
+      const v5 = fixedNodes[u * 4 + 1];
+      const v6 = fixedNodes[u * 4 + 2];
+      const v7 = fixedNodes[u * 4 + 3];
+      if (!v1 || !v2 || !v3 || !v4 || !v5 || !v6 || !v7) continue;
+      // Skip structurally invalid hard duplicates
+      if (
+        v1 === v2 ||
+        v1 === v3 ||
+        v1 === v4 ||
+        v1 === v5 ||
+        v1 === v6 ||
+        v1 === v7 ||
+        v2 === v3 ||
+        v2 === v4 ||
+        v2 === v5 ||
+        v3 === v6 ||
+        v3 === v7 ||
+        v4 === v5 ||
+        v6 === v7
+      ) {
+        continue;
+      }
+      out[u] = this.calculateTreeBreakdown([v1, v2, v3, v4, v5, v6, v7], useRaceBonus).total;
+    }
+    return out;
   }
 
   private makeBranch(
@@ -995,10 +1294,12 @@ export class CompatibilitySearcher {
   }
 
   /**
-   * Exact best-first search for the top maxResults inheritance trees.
-   * Mirrors Python CompatibilitySearcher.solve_tree_puzzle().
+   * Exact best-first search for the top maxResults inheritance trees (depth >= 2).
+   * Uses the tuned legacy depth-2 fast path for depth === 2, and the memoized Tree DP + A*
+   * solver for depth >= 3 (or when forceDeepSolver is set).
    */
   solveTreePuzzle(options: SolveTreeOptions): SearchResult[] {
+    const depth = normalizeTreeDepth(options.depth);
     const {
       fixedNodes,
       allowDuplicates,
@@ -1007,7 +1308,30 @@ export class CompatibilitySearcher {
       maxPerParent = null,
       domainNodes = {},
       useRaceBonus,
+      objective = "total",
+      forceDeepSolver = false,
     } = options;
+
+    const useRb = useRaceBonus !== undefined ? useRaceBonus : this.useRaceBonus;
+    if (useRb) {
+      this.ensureRaceBonusTable();
+    }
+
+    if (depth > 2 || forceDeepSolver) {
+      return solveDeepTreePuzzle(
+        {
+          characters: this.characters,
+          charToIndex: this.charToIndex,
+          charRanks: this.charRanks,
+          excludedChars: this.excludedChars,
+          score2dTable: this.score2dTable,
+          raceBonusTable: useRb ? this.raceBonusTable : null,
+          get3dTableSlice: (pId) => this.getV13dTable(pId),
+          getFull3dTable: () => this.getFull3dTable(),
+        },
+        { ...options, depth, useRaceBonus: useRb, objective },
+      );
+    }
 
     const safeMaxResults =
       typeof maxResults === "number" && Number.isFinite(maxResults)
@@ -1019,11 +1343,6 @@ export class CompatibilitySearcher {
         : typeof maxPerParent === "number" && Number.isFinite(maxPerParent)
           ? Math.max(1, Math.floor(maxPerParent))
           : 1;
-
-    const useRb = useRaceBonus !== undefined ? useRaceBonus : this.useRaceBonus;
-    if (useRb) {
-      this.ensureRaceBonusTable();
-    }
 
     const startTime = performance.now();
     const timeLimitMs = timeLimitSec * 1000;
@@ -1524,11 +1843,12 @@ export class CompatibilitySearcher {
   }
 
   searchPuzzlePath(options: SearchPuzzlePathOptions): SearchResult[] {
-    const fixedNodes: Partial<Record<1 | SlotNodeId, string>> = {
-      1: options.rootCharacter,
+    const fixedNodes: Partial<Record<TreeNodeId, string>> = {
       ...options.partialNodes,
+      1: options.rootCharacter,
     };
     return this.solveTreePuzzle({
+      depth: options.depth,
       fixedNodes,
       allowDuplicates: options.allowDuplicates,
       maxResults: options.maxResults,
@@ -1536,6 +1856,8 @@ export class CompatibilitySearcher {
       maxPerParent: options.maxPerParent,
       domainNodes: options.domainNodes,
       useRaceBonus: options.useRaceBonus,
+      objective: options.objective,
+      forceDeepSolver: options.forceDeepSolver,
     });
   }
 }

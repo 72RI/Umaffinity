@@ -108,6 +108,10 @@ export class TripletMinHeap {
     return this.len;
   }
 
+  peekKey(): number {
+    return this.keys[0];
+  }
+
   push(key: number, a: number, b: number): void {
     let idx = this.len++;
     const keys = this.keys;
