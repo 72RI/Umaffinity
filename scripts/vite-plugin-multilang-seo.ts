@@ -245,11 +245,44 @@ function buildRobotsTxt(siteOrigin: string, basePath: string): string {
   return `User-agent: *\nAllow: /\n\nSitemap: ${sitemapUrl}\n`;
 }
 
+function buildExtendHeadGuardScript(basePath: string): string {
+  const cleanBase = normalizeBasePath(basePath);
+  return `    <script>(function(){try{var o=window.location.origin,r=document.referrer||"",byRef=!!o&&(r===o||r.indexOf(o+"/")===0),bySess=false;try{bySess=window.sessionStorage.getItem("umaffinity:extend_allowed")==="1"}catch(e){}if(!byRef&&!bySess){window.location.replace(${JSON.stringify(cleanBase)})}}catch(e){window.location.replace(${JSON.stringify(cleanBase)})}})();</script>`;
+}
+
+function renderExtendHtml(templateHtml: string, basePath: string): string {
+  const cleanBase = normalizeBasePath(basePath);
+  let html = templateHtml.replace(
+    /<html\b[^>]*>/i,
+    `<html lang="en" data-app-mode="extend">`,
+  );
+  html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>Umaffinity</title>`);
+
+  const guardBlock = [
+    `    <meta name="robots" content="noindex, nofollow" />`,
+    buildExtendHeadGuardScript(cleanBase),
+    `    <noscript><meta http-equiv="refresh" content="0;url=${escapeHtml(cleanBase)}" /></noscript>`,
+  ].join("\n");
+
+  if (/<meta\s+charset=[^>]*>/i.test(html)) {
+    html = html.replace(/(<meta\s+charset=[^>]*>)/i, `$1\n${guardBlock}`);
+  } else {
+    html = html.replace(/(<head[^>]*>)/i, `$1\n${guardBlock}`);
+  }
+  return html;
+}
+
 function buildCloudflareHeaders(): string {
   return [
     "/*",
     "  X-Content-Type-Options: nosniff",
     "  Referrer-Policy: strict-origin-when-cross-origin",
+    "",
+    "/extend",
+    "  X-Robots-Tag: noindex, nofollow",
+    "",
+    "/extend/*",
+    "  X-Robots-Tag: noindex, nofollow",
     "",
     "/assets/*",
     "  Cache-Control: public, max-age=31536000, immutable",
@@ -322,12 +355,28 @@ export function multilangSeoPlugin(
           return;
         }
 
-        // Match /ja, /ja/, /en/, /zh-tw/, /zh-cn/, /ko/ in dev mode
+        // Match /extend, /extend/, /ja, /ja/, /en/, /zh-tw/, /zh-cn/, /ko/ in dev mode
         const stripped =
           basePath !== "/" && pathname.startsWith(basePath)
             ? pathname.slice(basePath.length)
             : pathname.replace(/^\/+/, "");
         const slug = stripped.replace(/\/+$/, "").toLowerCase();
+
+        if (slug === "extend") {
+          try {
+            const rawHtml = readFileSync(resolve(config.root, "index.html"), "utf-8");
+            const transformed = await server.transformIndexHtml(rawUrl, rawHtml);
+            const extendHtml = renderExtendHtml(transformed, basePath);
+            res.statusCode = 200;
+            res.setHeader("Content-Type", "text/html; charset=utf-8");
+            res.setHeader("X-Robots-Tag", "noindex, nofollow");
+            res.end(extendHtml);
+          } catch (err) {
+            next(err as Error);
+          }
+          return;
+        }
+
         const spec = slugToSpec.get(slug);
         if (!spec) {
           next();
@@ -394,6 +443,13 @@ export function multilangSeoPlugin(
           source: localizedHtml,
         });
       }
+
+      // 2b. Emit noindex Extended Mode entry (/extend/) with pre-render referrer guard
+      this.emitFile({
+        type: "asset",
+        fileName: "extend/index.html",
+        source: renderExtendHtml(templateHtml, basePath),
+      });
 
       // 3. Emit multilingual sitemap.xml & robots.txt
       this.emitFile({

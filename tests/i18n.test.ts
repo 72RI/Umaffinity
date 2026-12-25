@@ -19,7 +19,7 @@ import {
   normalizeLocaleCode,
   SUPPORTED_LOCALE_CODES,
   TRANSLATION_NOTICES,
-  type HelpPageId,
+  type HelpDocId,
 } from "../src/i18n";
 import {
   decodeProfileShareCode,
@@ -72,8 +72,8 @@ describe("5-Language i18n, Help Docs, Browser Detection, and CodedError", () => 
     }
   });
 
-  it("has complete, structurally identical 3-page help documents across all 5 locales", () => {
-    const pages: HelpPageId[] = ["search", "profiles", "g1"];
+  it("has complete, structurally identical 4-doc help bundles across all 5 locales", () => {
+    const pages: HelpDocId[] = ["search", "searchExtended", "profiles", "g1"];
     for (const page of pages) {
       const jaDoc = HELP_BUNDLES.ja[page];
       for (const locale of SUPPORTED_LOCALE_CODES) {

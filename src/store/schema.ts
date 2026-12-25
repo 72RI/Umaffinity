@@ -1,7 +1,8 @@
 /** Versioned persistence schema for Umaffinity PWA user data. */
 
 import { isPresetProfileId } from "../data";
-import type { SlotNodeId } from "../engine/types";
+import { MAX_UI_TREE_DEPTH, MIN_TREE_DEPTH } from "../engine/puzzle";
+import type { TreeSlotNodeId } from "../engine/types";
 import {
   CodedError,
   detectBrowserLocale,
@@ -184,9 +185,11 @@ export type SlotDomainSpec =
 export interface SavedSearchQuery {
   id: string;
   name: string;
+  /** Optional tree depth >= 2 (defaults to 2 for backward compatibility). */
+  depth?: number;
   rootCharacter: string;
-  fixedNodes: Partial<Record<SlotNodeId, string>>;
-  slotDomains: Partial<Record<SlotNodeId, SlotDomainSpec>>;
+  fixedNodes: Partial<Record<TreeSlotNodeId, string>>;
+  slotDomains: Partial<Record<TreeSlotNodeId, SlotDomainSpec>>;
   allowDuplicates: boolean;
   maxPerParent: number;
   maxResults: number;
@@ -452,17 +455,24 @@ export function normalizeUserStore(raw: unknown): UserStoreV1 {
       if (!q || typeof q !== "object") continue;
       const qr = q as Record<string, unknown>;
       if (typeof qr.rootCharacter !== "string" || !qr.rootCharacter) continue;
+      const savedDepth =
+        typeof qr.depth === "number" &&
+        Number.isFinite(qr.depth) &&
+        Math.floor(qr.depth) >= MIN_TREE_DEPTH
+          ? Math.min(MAX_UI_TREE_DEPTH, Math.floor(qr.depth))
+          : undefined;
       savedQueries.push({
         id: typeof qr.id === "string" && qr.id ? qr.id : createId(),
         name: typeof qr.name === "string" && qr.name ? qr.name : qr.rootCharacter,
+        ...(savedDepth !== undefined && savedDepth > MIN_TREE_DEPTH ? { depth: savedDepth } : {}),
         rootCharacter: qr.rootCharacter,
         fixedNodes:
           qr.fixedNodes && typeof qr.fixedNodes === "object"
-            ? (qr.fixedNodes as Partial<Record<SlotNodeId, string>>)
+            ? (qr.fixedNodes as Partial<Record<TreeSlotNodeId, string>>)
             : {},
         slotDomains:
           qr.slotDomains && typeof qr.slotDomains === "object"
-            ? (qr.slotDomains as Partial<Record<SlotNodeId, SlotDomainSpec>>)
+            ? (qr.slotDomains as Partial<Record<TreeSlotNodeId, SlotDomainSpec>>)
             : {},
         allowDuplicates: Boolean(qr.allowDuplicates),
         maxPerParent:

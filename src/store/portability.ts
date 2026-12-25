@@ -6,7 +6,8 @@
 
 import { CHARACTER_ID_LEDGER } from "../data";
 import { compareCodePoint } from "../engine/bitset";
-import type { SlotNodeId } from "../engine/types";
+import { getNodeCountForDepth, MAX_UI_TREE_DEPTH, MIN_TREE_DEPTH } from "../engine/puzzle";
+import type { SearchObjective, TreeSlotNodeId } from "../engine/types";
 import { CodedError, type NonJaLocaleCode } from "../i18n";
 import {
   createId,
@@ -49,8 +50,12 @@ export interface SharedProfilePayload {
 }
 
 export interface ShareableSearchState {
+  /** Tree depth >= 2; omitted when 2 for full backward compatibility with PWA/main URLs. */
+  depth?: number;
+  /** Optimization objective for depth >= 3; omitted when "total" for backward compatibility. */
+  objective?: SearchObjective;
   root: string;
-  fixed?: Partial<Record<SlotNodeId, string>>;
+  fixed?: Partial<Record<TreeSlotNodeId, string>>;
   allowDuplicates?: boolean;
   maxPerParent?: number;
   maxResults?: number;
@@ -619,7 +624,14 @@ export function decodeProfileShareCode(
 // ============================================================================
 
 export function encodeSearchStateToHash(state: ShareableSearchState): string {
-  const json = JSON.stringify(state);
+  const payload: ShareableSearchState = { ...state };
+  if (payload.depth !== undefined && payload.depth <= MIN_TREE_DEPTH) {
+    delete payload.depth;
+  }
+  if (payload.objective === undefined || payload.objective === "total") {
+    delete payload.objective;
+  }
+  const json = JSON.stringify(payload);
   const encoded = bytesToBase64Url(textEncoder.encode(json));
   return `#q=${encoded}`;
 }
@@ -642,11 +654,26 @@ export function decodeSearchStateFromHash(hash: string): ShareableSearchState | 
 
     const out: ShareableSearchState = { root: obj.root.trim() };
 
+    let resolvedDepth = MIN_TREE_DEPTH;
+    if (
+      typeof obj.depth === "number" &&
+      Number.isFinite(obj.depth) &&
+      Math.floor(obj.depth) >= MIN_TREE_DEPTH
+    ) {
+      resolvedDepth = Math.min(MAX_UI_TREE_DEPTH, Math.floor(obj.depth));
+      if (resolvedDepth > MIN_TREE_DEPTH) {
+        out.depth = resolvedDepth;
+      }
+    }
+
     if (obj.fixed && typeof obj.fixed === "object" && !Array.isArray(obj.fixed)) {
       const rawFixed = obj.fixed as Record<string, unknown>;
-      const fixed: Partial<Record<SlotNodeId, string>> = {};
-      for (const slot of [2, 3, 4, 5, 6, 7] as const) {
-        const val = rawFixed[String(slot)];
+      const maxSlotId = getNodeCountForDepth(resolvedDepth);
+      const fixed: Partial<Record<TreeSlotNodeId, string>> = {};
+      for (const [k, val] of Object.entries(rawFixed)) {
+        if (!/^\d+$/.test(k)) continue;
+        const slot = Number.parseInt(k, 10);
+        if (slot < 2 || slot > maxSlotId) continue;
         if (typeof val === "string" && val.trim()) {
           fixed[slot] = val.trim();
         }
@@ -675,6 +702,9 @@ export function decodeSearchStateFromHash(hash: string): ShareableSearchState | 
     }
     if (typeof obj.useRaceBonus === "boolean") {
       out.useRaceBonus = obj.useRaceBonus;
+    }
+    if (obj.objective === "child-first" || obj.objective === "min-151") {
+      out.objective = obj.objective;
     }
 
     return out;
