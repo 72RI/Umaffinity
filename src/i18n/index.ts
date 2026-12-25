@@ -18,9 +18,9 @@ import localeZhTw from "./locales/zh-TW.json";
 import { TRANSLATION_NOTICES } from "./translationNotice";
 import type {
   DataCategory,
+  HelpDocId,
   HelpLocaleBundle,
   HelpPageDoc,
-  HelpPageId,
   LocaleCode,
   LocaleDataBundle,
   LocaleOverridePayload,
@@ -485,7 +485,7 @@ export class I18nService {
     return String(err);
   }
 
-  getHelpPage(pageId: HelpPageId): HelpPageDoc {
+  getHelpPage(pageId: HelpDocId): HelpPageDoc {
     return HELP_BUNDLES[this.locale]?.[pageId] ?? HELP_BUNDLES.en[pageId];
   }
 

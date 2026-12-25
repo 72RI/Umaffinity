@@ -31,7 +31,9 @@
   const doc = $derived(
     effectiveTab === "translation"
       ? null
-      : appBridge.getHelpPage(effectiveTab as HelpPageId),
+      : effectiveTab === "search" && appBridge.appMode === "extend"
+        ? appBridge.getHelpPage("searchExtended")
+        : appBridge.getHelpPage(effectiveTab as HelpPageId),
   );
 
   const translationNotice = $derived(appBridge.getTranslationNotice());
