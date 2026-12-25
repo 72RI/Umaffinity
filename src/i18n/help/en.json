@@ -1,70 +1,77 @@
 {
   "search": {
     "title": "How to Use Legacy Search",
-    "lead": "Simply pick the Trainee you want to raise and Umaffinity automatically calculates the highest-affinity inheritance trees (2 Parents + 4 Grandparents). Results update in real time whenever you change any condition.",
+    "lead": "Pick the Trainee at the top of the full-viewport inheritance tree (compact portrait cards) and Umaffinity automatically maximizes total affinity across all embedded depth-2 subtrees for your chosen depth (2–6).",
     "quickStartHeading": "Quick Start",
     "quickStart": [
-      "Select your target Trainee from the \"Trainee:\" dropdown at the top left.",
-      "The search runs automatically and displays the highest-affinity combinations as cards below.",
-      "Click any result card to view the expanded lineage tree and full score breakdown (base affinity + shared G1 races)."
+      "Open the left ☰ menu to pick tree \"Depth:\" (default 2, up to 6), then click the \"Trainee\" card at the top of the canvas to choose your target character.",
+      "Search runs automatically. On desktop, toggle the results sidebar with the right ☰ button (showing the live result count badge); on narrow/mobile screens, results stay expanded directly below the canvas.",
+      "Result #1 expands automatically when a search finishes. Click or tap any result row to toggle its details, or long-press a result header (or drag it on PC) and drop it onto any node in the tree canvas."
     ],
     "sections": [
       {
         "heading": "How to Refine or Change Results",
         "recipes": [
           {
-            "goal": "Lock a specific character as a Parent or Grandparent",
+            "goal": "Optimize multi-generation spark/parent plans (depth 3–6)",
             "steps": [
-              "Choose a character directly from the dropdown for Parent 1 / Parent 2 / Grand 1–4.",
-              "Optimal combinations for the remaining open slots are recalculated immediately."
+              "Choose Depth 2–6 (7–127 nodes / sum of 1–31 embedded depth-2 subtrees) from \"Depth:\" in the left ☰ menu.",
+              "Use the mouse wheel or two-finger pinch gesture (25%–200%), the bottom-left zoom buttons (Auto / 50% / 75% / 100%), scrollbars, or drag empty canvas space to pan."
             ]
           },
           {
-            "goal": "Restrict candidates per slot (e.g., owned characters only or Dirt runners)",
+            "goal": "Prioritize the Trainee's score or keep every subtree ≥ 151 (◎) (depth 3+)",
             "steps": [
-              "Click the \"Pool\" button next to any Parent or Grandparent slot.",
-              "Pick a saved profile (you can also check \"Invert profile\" to allow everyone NOT in an exclusion list) or manually check characters for a one-time pool."
+              "Choose between \"Maximize Total Tree Score (Default)\", \"Prioritize Top (Child) Score\", and \"Prioritize Subtrees ≥ 151 (◎)\" from \"Priority:\" in the left ☰ menu.",
+              "Helpful for short-distance or dirt trainees where maximizing the grand total alone can sacrifice the top subtree score (if some subtrees cannot reach 151, the 151+ mode raises them as close to 151 as possible)."
+            ]
+          },
+          {
+            "goal": "Lock a specific character or restrict candidate pools on any node",
+            "steps": [
+              "Click any node card in the inheritance tree canvas.",
+              "Search and pick one character in the \"Single Character\" tab, or switch to \"Load from Profile\" (with optional Invert) / \"Select Manually\" to restrict candidates for that node."
             ]
           },
           {
             "goal": "Exclude unowned characters across the entire search",
             "steps": [
-              "Choose your unowned profile from the \"Exclude:\" dropdown in the top bar (create profiles in the Profile Manager tab)."
+              "Choose your unowned profile from \"Exclude:\" in the left ☰ menu (create profiles in the Profile Manager tab)."
             ]
           },
           {
             "goal": "Allow or forbid duplicate characters across Parents and Grandparents",
             "steps": [
               "Toggle the \"Allow Duplicate Legacies\" checkbox.",
-              "When OFF (default), all 7 characters in the tree are distinct. When ON, cross-branch duplicates (such as sharing a Grandparent between Parent 1 and Parent 2) are allowed, while structurally illegal in-game duplicates remain blocked."
+              "When OFF (default), each depth-2 subtree (7 nodes) has 7 distinct characters while 3+ generation loop reuse (e.g., Trainee = Great-grandparent) remains allowed as in-game. When ON, cross-branch duplicates within each depth-2 subtree are allowed while structurally illegal depth-2 bloodline duplicates stay blocked."
             ]
           },
           {
-            "goal": "Avoid seeing the same Parent pair repeatedly / compare Grandparent variants",
+            "goal": "Avoid seeing the same Parent pair repeatedly / compare deeper variants",
             "steps": [
               "Adjust \"Max per Parent Pair:\".",
-              "At 1 (default), only the best Grandparent layout is shown per unique Parent pair so you can compare diverse Parents. Increase it to see alternative Grandparent sets under the same Parent pair."
+              "At 1 (default), only the best combination is shown per unique root Parent pair so you can compare diverse Parents. Increase it to compare deeper ancestor variants under the same Parent pair."
             ]
           },
           {
             "goal": "View more candidate results",
             "steps": [
-              "Change \"Max Results:\" (1–300, default 30) to show more or fewer top combinations."
+              "Change \"Max Results:\" (1–300, default 30) to show more or fewer top combinations in the sidebar."
             ]
           },
           {
             "goal": "Include Shared G1 Race Bonus (+3 per shared G1 win)",
             "steps": [
-              "Check \"Include Shared G1 Race Bonus (+3/G1)\" in the top bar.",
-              "By default, each character's URA Scenario career goal G1 races are bundled. Shared G1 wins between Parents and between each Parent and their Grandparents are automatically added (Classic and Senior editions of the same G1 are normalized as one race, matching in-game rules)."
+              "Check \"Include Shared G1 Race Bonus (+3/G1)\" in the left ☰ menu.",
+              "By default, each character's URA Scenario career goal G1 races are bundled. Shared G1 wins between Parents and between each Parent and their Grandparents are automatically summed across all embedded depth-2 subtrees (Classic and Senior editions of the same G1 count as one race)."
             ],
             "note": "Default goal data is based on URA Scenario objectives and may include very difficult races (near-loss events), and may differ from your actual trained legacies' race histories. Treat bonus-included scores as a reference or planning baseline, and customize races in \"G1 Race Editor\" as needed."
           },
           {
-            "goal": "Use a result as a starting point and swap out specific slots",
+            "goal": "Place a result onto the Trainee, a Parent, or any node in the tree to refine it",
             "steps": [
-              "Click a result card to open Details, then click \"Load onto Board\".",
-              "Reset only the slots you want to re-optimize back to \"Unselected\" or pick another character to recalculate immediately."
+              "Long-press a result header in the sidebar (or drag it directly with a mouse on PC) and drop it onto any node on the tree canvas.",
+              "Dropping onto \"Trainee\" places the whole tree from the root, while dropping onto an ancestor node (e.g., \"P1\") grafts the result starting at that node and auto-expands depth up to 6 if needed."
             ]
           }
         ]
@@ -73,20 +80,20 @@
         "heading": "Buttons & Indicators",
         "items": [
           {
-            "label": "Affinity Symbols (◎ / ◉ / ▲)",
-            "detail": "◎ indicates 151+ affinity, ◉ indicates 51–150, and ▲ indicates 50 or below."
+            "label": "Affinity Symbols (◎ / ◉ / ▲) & Summary",
+            "detail": "Each depth-2 subtree shows ◎ for 151+, ◉ for 51–150, and ▲ for 50 or below. Collapsed sidebar rows summarize all subtrees alongside the total score; expand a row to inspect per-subtree breakdowns."
           },
           {
             "label": "Red Border Validation Error",
-            "detail": "If you manually lock the same character into structurally invalid positions (e.g., both Parents or within one Trainee–Parent–Grandparent line), conflicting slots highlight in red and search pauses until resolved."
+            "detail": "If you manually lock the same character within any character's depth-2 bloodline or in sibling parent slots, conflicting nodes highlight in red and search pauses until resolved."
           },
           {
             "label": "Reset All",
-            "detail": "Clears all locked characters and slot candidate pools on the board."
+            "detail": "Clears all locked characters and node candidate pools on the tree."
           },
           {
             "label": "Copy Query URL",
-            "detail": "Copies a shareable URL containing the current board locks and options for opening on another device or sharing on Discord/SNS."
+            "detail": "Copies a shareable URL containing the current tree depth, locked nodes, and options for opening on another device or sharing on Discord/SNS."
           },
           {
             "label": "Check Data Update",

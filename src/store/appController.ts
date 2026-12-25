@@ -12,11 +12,12 @@ import {
 } from "../data";
 import { EngineClient, type SearchResponse } from "../engine/workerClient";
 import type {
-  AssignmentTuple,
+  DeepScoreBreakdown,
   G1RaceMap,
   ScoreBreakdown,
   SearchPuzzlePathOptions,
   SourceDiff,
+  TreeNodeId,
 } from "../engine/types";
 import {
   CodedError,
@@ -345,10 +346,25 @@ export class AppController {
   }
 
   async calculateBreakdown(
-    assignment: AssignmentTuple,
+    assignment: readonly string[],
     useRaceBonus?: boolean,
   ): Promise<ScoreBreakdown> {
     return await this.engine.breakdown(assignment, useRaceBonus);
+  }
+
+  async calculateDeepBreakdown(
+    assignment: readonly string[],
+    useRaceBonus?: boolean,
+  ): Promise<DeepScoreBreakdown> {
+    return await this.engine.deepBreakdown(assignment, useRaceBonus);
+  }
+
+  async evaluateBoardSubtrees(
+    depth: number,
+    fixedNodes: Partial<Record<TreeNodeId, string>>,
+    useRaceBonus?: boolean,
+  ): Promise<Record<number, number>> {
+    return await this.engine.evaluateBoard(depth, fixedNodes, useRaceBonus);
   }
 
   async abortSearch(): Promise<void> {

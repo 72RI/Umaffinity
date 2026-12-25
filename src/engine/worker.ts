@@ -2,11 +2,12 @@
 
 import { CompatibilitySearcher } from "./searcher";
 import type {
-  AssignmentTuple,
+  DeepScoreBreakdown,
   G1RaceMap,
   ScoreBreakdown,
   SearchPuzzlePathOptions,
   SearchResult,
+  TreeNodeId,
 } from "./types";
 
 export type EngineWorkerRequest =
@@ -48,7 +49,20 @@ export type EngineWorkerRequest =
   | {
       id: number;
       type: "breakdown";
-      assignment: AssignmentTuple;
+      assignment: readonly string[];
+      useRaceBonus?: boolean;
+    }
+  | {
+      id: number;
+      type: "deepBreakdown";
+      assignment: readonly string[];
+      useRaceBonus?: boolean;
+    }
+  | {
+      id: number;
+      type: "evaluateBoard";
+      depth: number;
+      fixedNodes: Partial<Record<TreeNodeId, string>>;
       useRaceBonus?: boolean;
     };
 
@@ -90,6 +104,7 @@ export type EngineWorkerResponse =
       ok: true;
       type: "search";
       results: SearchResult[];
+      subtreeScores?: number[][];
       elapsedMs: number;
     }
   | {
@@ -97,6 +112,18 @@ export type EngineWorkerResponse =
       ok: true;
       type: "breakdown";
       breakdown: ScoreBreakdown;
+    }
+  | {
+      id: number;
+      ok: true;
+      type: "deepBreakdown";
+      breakdown: DeepScoreBreakdown;
+    }
+  | {
+      id: number;
+      ok: true;
+      type: "evaluateBoard";
+      scores: Record<number, number>;
     }
   | {
       id: number;
@@ -185,11 +212,15 @@ self.onmessage = (event: MessageEvent<EngineWorkerRequest>) => {
         const t0 = performance.now();
         const results = s.searchPuzzlePath(req.options);
         const elapsedMs = performance.now() - t0;
+        const subtreeScores = results.map((r) =>
+          s.calculateSubtreeScores(r.assignment, req.options.useRaceBonus),
+        );
         const res: EngineWorkerResponse = {
           id: req.id,
           ok: true,
           type: "search",
           results,
+          subtreeScores,
           elapsedMs,
         };
         self.postMessage(res);
@@ -203,6 +234,34 @@ self.onmessage = (event: MessageEvent<EngineWorkerRequest>) => {
           ok: true,
           type: "breakdown",
           breakdown,
+        };
+        self.postMessage(res);
+        break;
+      }
+      case "deepBreakdown": {
+        const s = requireSearcher();
+        const breakdown = s.calculateDeepTreeBreakdown(req.assignment, req.useRaceBonus);
+        const res: EngineWorkerResponse = {
+          id: req.id,
+          ok: true,
+          type: "deepBreakdown",
+          breakdown,
+        };
+        self.postMessage(res);
+        break;
+      }
+      case "evaluateBoard": {
+        const s = requireSearcher();
+        const scores = s.evaluatePartialTreeSubtrees(
+          req.depth,
+          req.fixedNodes,
+          req.useRaceBonus,
+        );
+        const res: EngineWorkerResponse = {
+          id: req.id,
+          ok: true,
+          type: "evaluateBoard",
+          scores,
         };
         self.postMessage(res);
         break;

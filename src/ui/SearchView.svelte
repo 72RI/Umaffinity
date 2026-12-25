@@ -1,14 +1,20 @@
 <script lang="ts">
+  import { onDestroy, type Snippet } from "svelte";
   import {
-    CELL_BY_NODE,
-    getScoreRank,
-    SLOT_NAME_I18N_KEYS,
-    SLOT_NODE_IDS,
-    validateBoardSelection,
-    type CellKey,
-    type ScoreBreakdown,
+    extractSubtreeAssignment,
+    getDepthFromNodeCount,
+    getGraftTargetNodes,
+    getNodeCountForDepth,
+    getNodeDepth,
+    mapGraftNode,
+    MAX_UI_TREE_DEPTH,
+    MIN_TREE_DEPTH,
+    normalizeTreeDepth,
+    validateTreeSelection,
+    type SearchObjective,
     type SearchResult,
-    type SlotNodeId,
+    type TreeNodeId,
+    type TreeSlotNodeId,
   } from "../engine";
   import { appBridge } from "../lib/appState.svelte";
   import { copyTextToClipboard } from "../lib/clipboard";
@@ -17,24 +23,56 @@
     type ShareableSearchState,
     type SlotDomainSpec,
   } from "../store";
-  import SlotModal from "./SlotModal.svelte";
+  import LeftSidebar from "./LeftSidebar.svelte";
+  import NodePickerModal from "./NodePickerModal.svelte";
+  import ResultDetailModal from "./ResultDetailModal.svelte";
+  import ResultsSidebar from "./ResultsSidebar.svelte";
+  import TreeCanvas from "./TreeCanvas.svelte";
+  import {
+    buildRankSummaryTokens,
+    formatResultCopyText,
+    getNodeRoleLabel,
+  } from "./treeUiHelpers";
+
+  export interface SearchStatusSnapshot {
+    count: number;
+    searching: boolean;
+    hasError: boolean;
+    hasRoot: boolean;
+  }
 
   interface Props {
     initialQuery?: ShareableSearchState | null;
+    leftOpen?: boolean;
+    rightOpen?: boolean;
+    onCloseLeft?: () => void;
+    onCloseRight?: () => void;
+    onStatusChange?: (status: SearchStatusSnapshot) => void;
+    desktopFooter?: Snippet;
   }
 
-  let { initialQuery = null }: Props = $props();
+  let {
+    initialQuery = null,
+    leftOpen = false,
+    rightOpen = false,
+    onCloseLeft,
+    onCloseRight,
+    onStatusChange,
+    desktopFooter,
+  }: Props = $props();
 
-  // 7-node board state
+  // Arbitrary-depth inheritance tree board state (nodes 1 .. 2^(depth+1)-1)
+  let depth = $state(MIN_TREE_DEPTH);
   let rootChar = $state("");
-  let fixedSlots = $state<Partial<Record<SlotNodeId, string>>>({});
-  let domainSlots = $state<Partial<Record<SlotNodeId, SlotDomainSpec>>>({});
+  let fixedSlots = $state<Partial<Record<TreeSlotNodeId, string>>>({});
+  let domainSlots = $state<Partial<Record<TreeSlotNodeId, SlotDomainSpec>>>({});
 
   const MIN_RESULTS = 1;
   const MAX_RESULTS = 300;
   const DEFAULT_RESULTS = 30;
 
-  // Search options (raw input strings keep typing smooth without corrupting sibling fields)
+  // Search options
+  let objective = $state<SearchObjective>("total");
   let allowDuplicates = $state(false);
   let maxResults = $state(DEFAULT_RESULTS);
   let maxResultsInput = $state(String(DEFAULT_RESULTS));
@@ -45,8 +83,49 @@
   let searching = $state(false);
   let lastElapsedMs = $state<number | null>(null);
   let results = $state<SearchResult[]>([]);
-  let activeModalSlot = $state<SlotNodeId | null>(null);
+  let subtreeScoresList = $state<number[][]>([]);
+  let liveSubtreeScores = $state<Record<number, number>>({});
+  let activePickerNode = $state<TreeNodeId | null>(null);
   let searchSeq = 0;
+  let evalSeq = 0;
+
+  // Modal detail state (either from sidebar "Expand Detail" or clicking a live subtree score badge)
+  let modalDetail = $state<{
+    score: number;
+    assignment: string[];
+    subtreeScores: number[];
+    initialSubtreeRoot: number;
+  } | null>(null);
+
+  // Unified pointer-event Drag & Drop state (Sidebar -> TreeCanvas arbitrary node)
+  let dragState = $state<{
+    resultIdx: number;
+    result: SearchResult;
+    subtreeScores: number[];
+    resultDepth: number;
+    pointerType: string;
+    x: number;
+    y: number;
+    targetNodeId: TreeNodeId | null;
+  } | null>(null);
+
+  const dropPreviewNodes = $derived.by(() => {
+    if (!dragState || dragState.targetNodeId === null) {
+      return new Set<TreeNodeId>();
+    }
+    const targetDepth = getNodeDepth(dragState.targetNodeId);
+    const previewMaxDepth = Math.min(
+      MAX_UI_TREE_DEPTH,
+      Math.max(depth, targetDepth + dragState.resultDepth),
+    );
+    return new Set(
+      getGraftTargetNodes(
+        dragState.targetNodeId,
+        dragState.resultDepth,
+        previewMaxDepth,
+      ),
+    );
+  });
 
   function parseStrictIntInRange(raw: string, min: number, max: number): number | null {
     const trimmed = raw.trim();
@@ -94,23 +173,22 @@
     maxPerParentInput = String(resolved);
   }
 
-  // Lightbox detail state
-  let detailResult = $state<SearchResult | null>(null);
-  let detailBreakdown = $state<ScoreBreakdown | null>(null);
-  let detailSeq = 0;
-
   // Hydrate from URL hash if provided
   let appliedInitialQuery = false;
   $effect(() => {
     if (appliedInitialQuery || !initialQuery || !appBridge.snap.initialized) return;
     appliedInitialQuery = true;
     const avail = new Set(appBridge.snap.availableCharacters);
+    const resolvedDepth = normalizeTreeDepth(initialQuery.depth, MAX_UI_TREE_DEPTH);
+    depth = resolvedDepth;
+
     if (avail.has(initialQuery.root)) {
       rootChar = initialQuery.root;
     }
     if (initialQuery.fixed) {
-      const nextFixed: Partial<Record<SlotNodeId, string>> = {};
-      for (const nid of SLOT_NODE_IDS) {
+      const maxNode = getNodeCountForDepth(resolvedDepth);
+      const nextFixed: Partial<Record<TreeSlotNodeId, string>> = {};
+      for (let nid = 2; nid <= maxNode; nid++) {
         const c = initialQuery.fixed[nid];
         if (c && avail.has(c)) nextFixed[nid] = c;
       }
@@ -123,7 +201,10 @@
       typeof initialQuery.maxResults === "number" &&
       Number.isFinite(initialQuery.maxResults)
     ) {
-      const clamped = Math.max(MIN_RESULTS, Math.min(MAX_RESULTS, Math.floor(initialQuery.maxResults)));
+      const clamped = Math.max(
+        MIN_RESULTS,
+        Math.min(MAX_RESULTS, Math.floor(initialQuery.maxResults)),
+      );
       maxResults = clamped;
       maxResultsInput = String(clamped);
     }
@@ -131,12 +212,18 @@
       typeof initialQuery.maxPerParent === "number" &&
       Number.isFinite(initialQuery.maxPerParent)
     ) {
-      const clamped = Math.max(1, Math.min(maxResults, Math.floor(initialQuery.maxPerParent)));
+      const clamped = Math.max(
+        1,
+        Math.min(maxResults, Math.floor(initialQuery.maxPerParent)),
+      );
       maxPerParent = clamped;
       maxPerParentInput = String(clamped);
     }
     if (typeof initialQuery.useRaceBonus === "boolean") {
       void appBridge.controller.applyTransientUseRaceBonus(initialQuery.useRaceBonus);
+    }
+    if (initialQuery.objective === "child-first" || initialQuery.objective === "min-151") {
+      objective = initialQuery.objective;
     }
   });
 
@@ -147,31 +234,57 @@
       rootChar = "";
     }
     let changed = false;
-    const nextFixed: Partial<Record<SlotNodeId, string>> = { ...fixedSlots };
-    for (const nid of SLOT_NODE_IDS) {
-      const v = nextFixed[nid];
+    const nextFixed: Partial<Record<TreeSlotNodeId, string>> = { ...fixedSlots };
+    for (const [k, v] of Object.entries(nextFixed)) {
       if (v && !avail.has(v)) {
-        delete nextFixed[nid];
+        delete nextFixed[Number(k)];
         changed = true;
       }
     }
     if (changed) fixedSlots = nextFixed;
   });
 
-  const validation = $derived.by(() => {
-    const byCell: Partial<Record<CellKey, string | null>> = {
-      "0,0": rootChar || null,
-    };
-    for (const nid of SLOT_NODE_IDS) {
-      byCell[CELL_BY_NODE[nid]] = domainSlots[nid] ? null : (fixedSlots[nid] ?? null);
+  // Active fixed nodes within current depth (domain slots are excluded from fixed-duplicate errors)
+  const activeFixedByNode = $derived.by(() => {
+    const maxNode = getNodeCountForDepth(depth);
+    const map: Partial<Record<TreeNodeId, string>> = {};
+    if (rootChar) map[1] = rootChar;
+    for (let nid = 2; nid <= maxNode; nid++) {
+      if (domainSlots[nid]) continue;
+      const val = fixedSlots[nid];
+      if (val) map[nid] = val;
     }
-    return validateBoardSelection(byCell);
+    return map;
   });
 
-  // Always-on instant search whenever inputs or backend state change
+  const validation = $derived.by(() => validateTreeSelection(depth, activeFixedByNode));
+
+  // Evaluate live compatibility scores for any completed 7-node depth-2 subtrees on the canvas
   $effect(() => {
     if (!appBridge.snap.initialized) return;
-    // Track reactive dependencies explicitly
+    const currentDepth = depth;
+    const fixedSnapshot = { ...activeFixedByNode };
+    const useRb = appBridge.snap.effectiveUseRaceBonus;
+    void appBridge.snap.version;
+
+    const seq = ++evalSeq;
+    void appBridge.controller
+      .evaluateBoardSubtrees(currentDepth, fixedSnapshot, useRb)
+      .then((scores) => {
+        if (seq !== evalSeq) return;
+        liveSubtreeScores = scores;
+      })
+      .catch(() => {
+        if (seq !== evalSeq) return;
+        liveSubtreeScores = {};
+      });
+  });
+
+  // Always-on instant search (with slight debounce at depth >= 4 to stay responsive)
+  $effect(() => {
+    if (!appBridge.snap.initialized) return;
+    const currentDepth = depth;
+    const currentObjective = objective;
     const currentRoot = rootChar;
     const currentFixed = $state.snapshot(fixedSlots);
     const currentDomains = domainSlots;
@@ -186,53 +299,87 @@
       searchSeq++;
       searching = false;
       results = [];
+      subtreeScoresList = [];
       lastElapsedMs = null;
       return;
     }
 
     const reqSeq = ++searchSeq;
-    searching = true;
-    const resolvedDomains: Partial<Record<SlotNodeId, string[]>> = {};
-    for (const nid of SLOT_NODE_IDS) {
+    const maxNode = getNodeCountForDepth(currentDepth);
+    const scopedFixed: Partial<Record<TreeSlotNodeId, string>> = {};
+    const resolvedDomains: Partial<Record<TreeSlotNodeId, string[]>> = {};
+
+    for (let nid = 2; nid <= maxNode; nid++) {
       const spec = currentDomains[nid];
       if (spec) {
         resolvedDomains[nid] = appBridge.controller.resolveSlotDomain(spec);
+      } else if (currentFixed[nid]) {
+        scopedFixed[nid] = currentFixed[nid];
       }
     }
 
-    void appBridge.controller
-      .search({
-        rootCharacter: currentRoot,
-        partialNodes: currentFixed,
-        domainNodes: resolvedDomains,
-        allowDuplicates: currentAllowDup,
-        maxPerParent: currentMpp,
-        maxResults: currentMaxRes,
-        useRaceBonus: currentUseRb,
-      })
-      .then((res) => {
-        if (reqSeq !== searchSeq) return;
-        results = res.results;
-        lastElapsedMs = res.elapsedMs;
-      })
-      .catch((err) => {
-        if (reqSeq !== searchSeq) return;
-        appBridge.pushToast(
-          appBridge.tr("toast.search_error", {
-            message: appBridge.formatError(err),
-          }),
-          "error",
-          5000,
-        );
-      })
-      .finally(() => {
-        if (reqSeq === searchSeq) {
-          searching = false;
-        }
-      });
+    const runSearch = (): void => {
+      if (reqSeq !== searchSeq) return;
+      searching = true;
+      void appBridge.controller
+        .search({
+          depth: currentDepth,
+          rootCharacter: currentRoot,
+          partialNodes: scopedFixed,
+          domainNodes: resolvedDomains,
+          allowDuplicates: currentAllowDup,
+          maxPerParent: currentMpp,
+          maxResults: currentMaxRes,
+          useRaceBonus: currentUseRb,
+          objective: currentObjective,
+        })
+        .then((res) => {
+          if (reqSeq !== searchSeq) return;
+          results = res.results;
+          subtreeScoresList = res.subtreeScores;
+          lastElapsedMs = res.elapsedMs;
+        })
+        .catch((err) => {
+          if (reqSeq !== searchSeq) return;
+          const msg = appBridge.formatError(err);
+          if (msg !== "Search aborted.") {
+            appBridge.pushToast(
+              appBridge.tr("toast.search_error", { message: msg }),
+              "error",
+              5000,
+            );
+          }
+        })
+        .finally(() => {
+          if (reqSeq === searchSeq) {
+            searching = false;
+          }
+        });
+    };
+
+    if (currentDepth >= 4) {
+      const timer = setTimeout(runSearch, 120);
+      return () => clearTimeout(timer);
+    }
+    runSearch();
   });
 
-  function setSlotSingle(nodeId: SlotNodeId, chara: string): void {
+  async function abortCurrentSearch(): Promise<void> {
+    searchSeq++;
+    searching = false;
+    try {
+      await appBridge.controller.abortSearch();
+      appBridge.pushToast(appBridge.tr("toast.search_aborted"), "info", 2200);
+    } catch {
+      // Ignore abort cleanup error
+    }
+  }
+
+  function setNodeFixed(nodeId: TreeNodeId, chara: string | null): void {
+    if (nodeId === 1) {
+      rootChar = chara ?? "";
+      return;
+    }
     const nextDomain = { ...domainSlots };
     delete nextDomain[nodeId];
     domainSlots = nextDomain;
@@ -243,32 +390,30 @@
     fixedSlots = nextFixed;
   }
 
-  function applySlotDomain(nodeId: SlotNodeId, spec: SlotDomainSpec | null): void {
+  function setNodeDomain(nodeId: TreeNodeId, spec: SlotDomainSpec | null): void {
+    if (nodeId === 1) return;
     const nextFixed = { ...fixedSlots };
     delete nextFixed[nodeId];
     fixedSlots = nextFixed;
 
     const nextDomain = { ...domainSlots };
-    if (spec) {
-      nextDomain[nodeId] = spec;
-    } else {
-      delete nextDomain[nodeId];
-    }
+    if (spec) nextDomain[nodeId] = spec;
+    else delete nextDomain[nodeId];
     domainSlots = nextDomain;
   }
 
-  function formatDomainBadge(spec: SlotDomainSpec): string {
-    const resolved = appBridge.controller.resolveSlotDomain(spec);
-    if (spec.type === "profile") {
-      const name = appBridge.controller.getProfileDisplayName(spec.profileId) ?? "?";
-      const suffix = spec.inverted ? appBridge.tr("search.slot_label_inverted") : "";
-      return appBridge.tr("search.slot_label_profile", {
-        name,
-        suffix,
-        count: resolved.length,
-      });
+  function clearNode(nodeId: TreeNodeId): void {
+    if (nodeId === 1) {
+      rootChar = "";
+      return;
     }
-    return appBridge.tr("search.slot_label_custom", { count: resolved.length });
+    const nextFixed = { ...fixedSlots };
+    delete nextFixed[nodeId];
+    fixedSlots = nextFixed;
+
+    const nextDomain = { ...domainSlots };
+    delete nextDomain[nodeId];
+    domainSlots = nextDomain;
   }
 
   function resetAll(): void {
@@ -276,52 +421,282 @@
     fixedSlots = {};
     domainSlots = {};
     results = [];
+    subtreeScoresList = [];
+    liveSubtreeScores = {};
     lastElapsedMs = null;
   }
 
-  function closeDetail(): void {
-    detailSeq++;
-    detailResult = null;
-    detailBreakdown = null;
-  }
+  // Notify App.svelte so the right hamburger button displays live count/spinner/error badges
+  $effect(() => {
+    onStatusChange?.({
+      count: results.length,
+      searching,
+      hasError: validation.errorNodes.size > 0,
+      hasRoot: Boolean(rootChar),
+    });
+  });
 
-  function onDetailKeydown(e: KeyboardEvent): void {
-    if (e.key === "Escape" && detailResult) {
-      closeDetail();
+  // Mobile drag-and-drop edge auto-scroll so dragging from bottom results up to canvas works cleanly
+  let dragAutoScrollRaf: number | null = null;
+  let lastDragPointerY = 0;
+
+  function stopDragAutoScroll(): void {
+    if (dragAutoScrollRaf !== null) {
+      cancelAnimationFrame(dragAutoScrollRaf);
+      dragAutoScrollRaf = null;
     }
   }
 
-  async function openDetail(res: SearchResult): Promise<void> {
-    const reqSeq = ++detailSeq;
-    detailResult = res;
-    detailBreakdown = null;
-    try {
-      const bd = await appBridge.controller.calculateBreakdown(
-        $state.snapshot(res.assignment),
-        appBridge.snap.effectiveUseRaceBonus,
+  function stepDragAutoScroll(): void {
+    if (!dragState || typeof window === "undefined") {
+      dragAutoScrollRaf = null;
+      return;
+    }
+    if (window.innerWidth < 1024) {
+      const edge = 72;
+      const vh = window.innerHeight;
+      let delta = 0;
+      if (lastDragPointerY < edge) {
+        delta = -Math.ceil(((edge - lastDragPointerY) / edge) * 14);
+      } else if (lastDragPointerY > vh - edge) {
+        delta = Math.ceil(((lastDragPointerY - (vh - edge)) / edge) * 14);
+      }
+      if (delta !== 0) {
+        window.scrollBy(0, delta);
+        const hit = hitTestTreeNode(dragState.x, dragState.y);
+        if (hit !== dragState.targetNodeId) {
+          dragState = { ...dragState, targetNodeId: hit };
+        }
+      }
+    }
+    dragAutoScrollRaf = requestAnimationFrame(stepDragAutoScroll);
+  }
+
+  onDestroy(() => {
+    stopDragAutoScroll();
+  });
+
+  // Drag & Drop handlers (Sidebar result -> arbitrary TreeCanvas node)
+  function startResultDrag(
+    idx: number,
+    point: { clientX: number; clientY: number; pointerId: number; pointerType: string },
+  ): void {
+    const res = results[idx];
+    if (!res) return;
+    const rDepth = Math.max(2, getDepthFromNodeCount(res.assignment.length));
+    lastDragPointerY = point.clientY;
+    dragState = {
+      resultIdx: idx,
+      result: res,
+      subtreeScores: subtreeScoresList[idx] ?? [res.score],
+      resultDepth: rDepth,
+      pointerType: point.pointerType,
+      x: point.clientX,
+      y: point.clientY,
+      targetNodeId: hitTestTreeNode(point.clientX, point.clientY),
+    };
+    stopDragAutoScroll();
+    dragAutoScrollRaf = requestAnimationFrame(stepDragAutoScroll);
+  }
+
+  function hitTestTreeNode(clientX: number, clientY: number): TreeNodeId | null {
+    const el = document.elementFromPoint(clientX, clientY);
+    const nodeEl = el?.closest<HTMLElement>("[data-tree-node-id]");
+    if (!nodeEl) return null;
+    const parsed = Number.parseInt(nodeEl.dataset.treeNodeId ?? "", 10);
+    return Number.isFinite(parsed) && parsed >= 1 ? parsed : null;
+  }
+
+  function updateDragPosition(clientX: number, clientY: number): void {
+    if (!dragState) return;
+    lastDragPointerY = clientY;
+    const hit = hitTestTreeNode(clientX, clientY);
+    dragState = {
+      ...dragState,
+      x: clientX,
+      y: clientY,
+      targetNodeId: hit,
+    };
+  }
+
+  function finishDrag(clientX: number, clientY: number): void {
+    if (!dragState) return;
+    stopDragAutoScroll();
+    const finalTarget = hitTestTreeNode(clientX, clientY) ?? dragState.targetNodeId;
+    const dropped = dragState;
+    dragState = null;
+    if (finalTarget !== null) {
+      graftResultOntoNode(dropped.result, dropped.resultDepth, finalTarget);
+    }
+  }
+
+  function cancelDrag(): void {
+    stopDragAutoScroll();
+    dragState = null;
+  }
+
+  function onGlobalPointerMove(e: PointerEvent): void {
+    if (!dragState) return;
+    updateDragPosition(e.clientX, e.clientY);
+  }
+
+  function onGlobalPointerUp(e: PointerEvent): void {
+    if (!dragState) return;
+    finishDrag(e.clientX, e.clientY);
+  }
+
+  function onGlobalPointerCancel(e: PointerEvent): void {
+    if (!dragState) return;
+    if (e.pointerType === "mouse" || dragState.pointerType !== "touch") {
+      cancelDrag();
+    }
+  }
+
+  // Non-passive touch listeners lock page scroll during active long-press drag on iOS/Android
+  $effect(() => {
+    if (typeof window === "undefined") return;
+
+    const handleGlobalTouchMove = (e: TouchEvent): void => {
+      if (!dragState) return;
+      e.preventDefault();
+      const t = e.touches[0];
+      if (t) updateDragPosition(t.clientX, t.clientY);
+    };
+
+    const handleGlobalTouchEnd = (e: TouchEvent): void => {
+      if (!dragState) return;
+      const t = e.changedTouches[0];
+      finishDrag(t ? t.clientX : dragState.x, t ? t.clientY : dragState.y);
+    };
+
+    const handleGlobalTouchCancel = (): void => {
+      if (dragState) cancelDrag();
+    };
+
+    window.addEventListener("touchmove", handleGlobalTouchMove, { passive: false });
+    window.addEventListener("touchend", handleGlobalTouchEnd, { passive: true });
+    window.addEventListener("touchcancel", handleGlobalTouchCancel, { passive: true });
+    return () => {
+      window.removeEventListener("touchmove", handleGlobalTouchMove);
+      window.removeEventListener("touchend", handleGlobalTouchEnd);
+      window.removeEventListener("touchcancel", handleGlobalTouchCancel);
+    };
+  });
+
+  function graftResultOntoNode(
+    res: SearchResult,
+    resultDepth: number,
+    targetRoot: TreeNodeId,
+  ): void {
+    const targetDepth = getNodeDepth(targetRoot);
+    const neededDepth = targetDepth + resultDepth;
+    const clipped = neededDepth > MAX_UI_TREE_DEPTH;
+    const nextDepth = Math.min(MAX_UI_TREE_DEPTH, Math.max(depth, neededDepth));
+    const maxNodeId = getNodeCountForDepth(nextDepth);
+    const srcCount = res.assignment.length;
+
+    const nextFixed = { ...fixedSlots };
+    const nextDomains = { ...domainSlots };
+    let nextRoot = rootChar;
+    let placedCount = 0;
+
+    for (let src = 1; src <= srcCount; src++) {
+      const dst = mapGraftNode(targetRoot, src);
+      if (dst > maxNodeId) continue;
+      const chara = res.assignment[src - 1];
+      if (!chara) continue;
+      if (dst === 1) {
+        nextRoot = chara;
+      } else {
+        nextFixed[dst] = chara;
+        delete nextDomains[dst];
+      }
+      placedCount++;
+    }
+
+    const expanded = nextDepth > depth;
+    depth = nextDepth;
+    rootChar = nextRoot;
+    fixedSlots = nextFixed;
+    domainSlots = nextDomains;
+
+    const slotLabel = getNodeRoleLabel(targetRoot, (k, p) => appBridge.tr(k, p));
+    if (clipped) {
+      appBridge.pushToast(
+        appBridge.tr("toast.graft_clipped", {
+          slot: slotLabel,
+          count: placedCount,
+          maxDepth: MAX_UI_TREE_DEPTH,
+        }),
+        "warning",
+        3800,
       );
-      if (reqSeq !== detailSeq) return;
-      detailBreakdown = bd;
-    } catch {
-      if (reqSeq !== detailSeq) return;
-      detailBreakdown = null;
+    } else if (expanded) {
+      appBridge.pushToast(
+        appBridge.tr("toast.graft_expanded", {
+          slot: slotLabel,
+          count: placedCount,
+          depth: nextDepth,
+        }),
+        "success",
+        3000,
+      );
+    } else {
+      appBridge.pushToast(
+        appBridge.tr("toast.graft_placed", {
+          slot: slotLabel,
+          count: placedCount,
+        }),
+        "info",
+        2400,
+      );
     }
   }
 
-  function loadResultIntoBoard(res: SearchResult): void {
-    const [v1, v2, v3, v4, v5, v6, v7] = res.assignment;
-    rootChar = v1;
-    domainSlots = {};
-    fixedSlots = { 2: v2, 3: v3, 4: v4, 5: v5, 6: v6, 7: v7 };
-    closeDetail();
-    appBridge.pushToast(appBridge.tr("toast.board_loaded"), "info", 2000);
+  function openResultModal(idx: number, initialSubtreeRoot = 1): void {
+    const item = results[idx];
+    if (!item) return;
+    modalDetail = {
+      score: item.score,
+      assignment: item.assignment.slice(),
+      subtreeScores: (subtreeScoresList[idx] ?? [item.score]).slice(),
+      initialSubtreeRoot,
+    };
+  }
+
+  function openCanvasSubtreeModal(rootNodeId: TreeNodeId): void {
+    const score = liveSubtreeScores[rootNodeId];
+    if (score === undefined) return;
+    // Extract the 7-node tuple from activeFixedByNode
+    const maxNode = getNodeCountForDepth(depth);
+    const fullArr = new Array<string>(maxNode).fill("");
+    for (let u = 1; u <= maxNode; u++) {
+      fullArr[u - 1] = activeFixedByNode[u] ?? "";
+    }
+    const tuple = extractSubtreeAssignment(fullArr, rootNodeId);
+    if (tuple.some((c) => !c)) return;
+    modalDetail = {
+      score,
+      assignment: tuple.slice(),
+      subtreeScores: [score],
+      initialSubtreeRoot: 1,
+    };
   }
 
   async function copyShareUrl(): Promise<void> {
     if (!rootChar) return;
+    const maxNode = getNodeCountForDepth(depth);
+    const scopedFixed: Partial<Record<TreeSlotNodeId, string>> = {};
+    for (let nid = 2; nid <= maxNode; nid++) {
+      if (!domainSlots[nid] && fixedSlots[nid]) {
+        scopedFixed[nid] = fixedSlots[nid];
+      }
+    }
     const hash = encodeSearchStateToHash({
+      depth,
+      objective,
       root: rootChar,
-      fixed: $state.snapshot(fixedSlots),
+      fixed: scopedFixed,
       allowDuplicates,
       maxPerParent,
       maxResults,
@@ -336,18 +711,18 @@
     );
   }
 
-  async function copyResultText(res: SearchResult): Promise<void> {
-    const [v1, v2, v3, v4, v5, v6, v7] = res.assignment.map((c) => appBridge.trChara(c));
-    const text = appBridge.tr("search.copy_tree_format", {
-      score: res.score,
-      v1,
-      v2,
-      v3,
-      v4,
-      v5,
-      v6,
-      v7,
-    });
+  async function copyTreeText(
+    score: number,
+    assignment: readonly string[],
+    subScores: readonly number[],
+  ): Promise<void> {
+    const text = formatResultCopyText(
+      score,
+      assignment,
+      subScores,
+      (k, p) => appBridge.tr(k, p),
+      (c) => appBridge.trChara(c),
+    );
     const ok = await copyTextToClipboard(text);
     appBridge.pushToast(
       ok ? appBridge.tr("toast.tree_copied") : appBridge.tr("toast.copy_failed"),
@@ -356,379 +731,143 @@
     );
   }
 
-  function rankMeta(score: number): { symbol: string; cls: string } {
-    const rank = getScoreRank(score);
-    if (rank === "triangle") return { symbol: "▲", cls: "text-rose-500" };
-    if (rank === "circle-dot") return { symbol: "◉", cls: "text-amber-500" };
-    return { symbol: "◎", cls: "text-emerald-500" };
+  async function copyResultByIdx(idx: number): Promise<void> {
+    const item = results[idx];
+    if (!item) return;
+    await copyTreeText(item.score, item.assignment, subtreeScoresList[idx] ?? [item.score]);
   }
-
-  const slotRows: Array<{
-    role: string;
-    nodeId: SlotNodeId;
-    cell: CellKey;
-  }> = [
-    { role: "search.role_parent", nodeId: 2, cell: "0,1" },
-    { role: "search.role_grandparent", nodeId: 4, cell: "0,2" },
-    { role: "search.role_grandparent", nodeId: 5, cell: "1,2" },
-    { role: "search.role_parent", nodeId: 3, cell: "2,1" },
-    { role: "search.role_grandparent", nodeId: 6, cell: "2,2" },
-    { role: "search.role_grandparent", nodeId: 7, cell: "3,2" },
-  ];
 </script>
 
-<svelte:window onkeydown={onDetailKeydown} />
+<svelte:window
+  onpointermove={onGlobalPointerMove}
+  onpointerup={onGlobalPointerUp}
+  onpointercancel={onGlobalPointerCancel}
+/>
 
-<div class="flex flex-col gap-4">
-  <!-- Minimal 7-node inheritance board -->
-  <section class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-    <div class="grid grid-cols-1 gap-3 lg:grid-cols-3">
-      <!-- Column 1: Child + Options -->
-      <div class="flex flex-col gap-2">
-        <label class="flex items-center gap-2 text-xs">
-          <span class="w-10 shrink-0 font-bold">{appBridge.tr("search.role_child")}</span>
-          <select
-            bind:value={rootChar}
-            class={`min-w-0 flex-1 rounded border px-2 py-1.5 text-xs dark:bg-slate-950 ${validation.errorCells.has("0,0") ? "border-rose-500 bg-rose-50 dark:bg-rose-950/40" : "border-slate-300 dark:border-slate-700"}`}
-          >
-            <option value="">{appBridge.tr("common.unselected")}</option>
-            {#each appBridge.snap.availableCharacters as c (c)}
-              <option value={c}>{appBridge.trChara(c)}</option>
-            {/each}
-          </select>
-        </label>
+<div class={`flex flex-1 flex-col lg:h-full lg:overflow-hidden ${dragState ? "select-none" : ""}`}>
+  <!-- Left Sidebar: Overlay drawer on desktop (lg:), top collapsible panel on mobile (< lg) -->
+  <LeftSidebar
+    open={leftOpen}
+    onClose={() => onCloseLeft?.()}
+    searchControls={{
+      depth,
+      onDepthChange: (d) => (depth = d),
+      objective,
+      onObjectiveChange: (o) => (objective = o),
+      allowDuplicates,
+      onAllowDuplicatesChange: (v) => (allowDuplicates = v),
+      maxResultsInput,
+      onMaxResultsInput,
+      onMaxResultsBlur,
+      maxPerParentInput,
+      onMaxPerParentInput,
+      onMaxPerParentBlur,
+      minResults: MIN_RESULTS,
+      maxResultsLimit: MAX_RESULTS,
+      maxResultsCurrent: maxResults,
+      hasRoot: Boolean(rootChar),
+      onResetAll: resetAll,
+      onCopyShareUrl: copyShareUrl,
+    }}
+  />
 
-        <div class="mt-1 flex flex-wrap items-center gap-3 text-xs">
-          <label class="flex cursor-pointer items-center gap-1.5">
-            <input type="checkbox" bind:checked={allowDuplicates} class="accent-cyan-600" />
-            <span>{appBridge.tr("search.allow_dup")}</span>
-          </label>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-3 text-xs">
-          <label class="flex items-center gap-1.5">
-            <span>{appBridge.tr("search.max_results")}</span>
-            <input
-              type="text"
-              inputmode="numeric"
-              value={maxResultsInput}
-              oninput={(e) => onMaxResultsInput(e.currentTarget.value)}
-              onblur={onMaxResultsBlur}
-              title={appBridge.tr("search.range_tip", { min: MIN_RESULTS, max: MAX_RESULTS })}
-              class="w-16 rounded border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
-            />
-          </label>
-          <label class="flex items-center gap-1.5">
-            <span>{appBridge.tr("search.max_parents")}</span>
-            <input
-              type="text"
-              inputmode="numeric"
-              value={maxPerParentInput}
-              oninput={(e) => onMaxPerParentInput(e.currentTarget.value)}
-              onblur={onMaxPerParentBlur}
-              title={appBridge.tr("search.range_tip", { min: 1, max: maxResults })}
-              class="w-16 rounded border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
-            />
-          </label>
-        </div>
-      </div>
-
-      <!-- Column 2: Parent 1 + Grand 1, 2 -->
-      <div class="flex flex-col gap-2">
-        {#each slotRows.slice(0, 3) as slot (slot.nodeId)}
-          {@const spec = domainSlots[slot.nodeId]}
-          <div class="flex items-center gap-1.5 text-xs">
-            <span class="w-12 shrink-0 text-right font-semibold text-slate-600 dark:text-slate-400">
-              {appBridge.tr(SLOT_NAME_I18N_KEYS[slot.nodeId])}
-            </span>
-            {#if spec}
-              <button
-                type="button"
-                class="min-w-0 flex-1 truncate rounded border border-cyan-600 bg-cyan-50 px-2 py-1.5 text-left text-xs font-medium text-cyan-800 dark:bg-cyan-950/50 dark:text-cyan-200"
-                onclick={() => (activeModalSlot = slot.nodeId)}
-              >
-                {formatDomainBadge(spec)}
-              </button>
-            {:else}
-              <select
-                value={fixedSlots[slot.nodeId] ?? ""}
-                onchange={(e) => setSlotSingle(slot.nodeId, e.currentTarget.value)}
-                class={`min-w-0 flex-1 rounded border px-2 py-1.5 text-xs dark:bg-slate-950 ${validation.errorCells.has(slot.cell) ? "border-rose-500 bg-rose-50 dark:bg-rose-950/40" : "border-slate-300 dark:border-slate-700"}`}
-              >
-                <option value="">{appBridge.tr("common.unselected")}</option>
-                {#each appBridge.snap.availableCharacters as c (c)}
-                  <option value={c}>{appBridge.trChara(c)}</option>
-                {/each}
-              </select>
-            {/if}
-            <button
-              type="button"
-              title={appBridge.tr("search.slot_btn_tip")}
-              class="shrink-0 rounded border border-slate-300 px-2 py-1.5 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-              onclick={() => (activeModalSlot = slot.nodeId)}
-            >
-              {appBridge.tr("search.slot_btn")}
-            </button>
-          </div>
-        {/each}
-      </div>
-
-      <!-- Column 3: Parent 2 + Grand 3, 4 -->
-      <div class="flex flex-col gap-2">
-        {#each slotRows.slice(3, 6) as slot (slot.nodeId)}
-          {@const spec = domainSlots[slot.nodeId]}
-          <div class="flex items-center gap-1.5 text-xs">
-            <span class="w-12 shrink-0 text-right font-semibold text-slate-600 dark:text-slate-400">
-              {appBridge.tr(SLOT_NAME_I18N_KEYS[slot.nodeId])}
-            </span>
-            {#if spec}
-              <button
-                type="button"
-                class="min-w-0 flex-1 truncate rounded border border-cyan-600 bg-cyan-50 px-2 py-1.5 text-left text-xs font-medium text-cyan-800 dark:bg-cyan-950/50 dark:text-cyan-200"
-                onclick={() => (activeModalSlot = slot.nodeId)}
-              >
-                {formatDomainBadge(spec)}
-              </button>
-            {:else}
-              <select
-                value={fixedSlots[slot.nodeId] ?? ""}
-                onchange={(e) => setSlotSingle(slot.nodeId, e.currentTarget.value)}
-                class={`min-w-0 flex-1 rounded border px-2 py-1.5 text-xs dark:bg-slate-950 ${validation.errorCells.has(slot.cell) ? "border-rose-500 bg-rose-50 dark:bg-rose-950/40" : "border-slate-300 dark:border-slate-700"}`}
-              >
-                <option value="">{appBridge.tr("common.unselected")}</option>
-                {#each appBridge.snap.availableCharacters as c (c)}
-                  <option value={c}>{appBridge.trChara(c)}</option>
-                {/each}
-              </select>
-            {/if}
-            <button
-              type="button"
-              title={appBridge.tr("search.slot_btn_tip")}
-              class="shrink-0 rounded border border-slate-300 px-2 py-1.5 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-              onclick={() => (activeModalSlot = slot.nodeId)}
-            >
-              {appBridge.tr("search.slot_btn")}
-            </button>
-          </div>
-        {/each}
-      </div>
+  <!-- Main Workspace: Full-viewport Tree Canvas + Right Push Sidebar (desktop) / Always-expanded below canvas (mobile) -->
+  <div class="flex flex-1 flex-col lg:h-full lg:flex-row lg:overflow-hidden">
+    <div class="relative flex min-w-0 flex-1 flex-col lg:h-full">
+      <TreeCanvas
+        {depth}
+        {rootChar}
+        {fixedSlots}
+        {domainSlots}
+        errorNodes={validation.errorNodes}
+        {liveSubtreeScores}
+        isDraggingResult={dragState !== null}
+        draggingResultDepth={dragState?.resultDepth ?? 2}
+        dropTargetNodeId={dragState?.targetNodeId ?? null}
+        {dropPreviewNodes}
+        {desktopFooter}
+        onResetAll={resetAll}
+        onNodeClick={(nid) => (activePickerNode = nid)}
+        onNodeClear={clearNode}
+        onSubtreeScoreClick={openCanvasSubtreeModal}
+      />
     </div>
 
-    <!-- Action Bar -->
-    <div class="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
-      <button
-        type="button"
-        class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-        onclick={resetAll}
-      >
-        {appBridge.tr("search.reset_all")}
-      </button>
-      <button
-        type="button"
-        disabled={!rootChar}
-        class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
-        onclick={copyShareUrl}
-      >
-        {appBridge.tr("search.copy_url")}
-      </button>
-      {#if validation.errorCells.size > 0}
-        <span class="text-xs font-semibold text-rose-500">
-          {appBridge.tr("search.dup_error")}
-        </span>
-      {:else if rootChar && !searching && lastElapsedMs !== null && results.length === 0}
-        <span class="text-xs font-semibold text-amber-600 dark:text-amber-400">
-          {appBridge.tr("toast.no_results")}
-        </span>
-      {/if}
-      <span class="ml-auto text-xs text-slate-500">
-        {#if searching}
-          {appBridge.tr("search.searching")}
-        {:else if lastElapsedMs !== null}
-          {appBridge.tr("search.status_summary", {
-            count: results.length,
-            ms: lastElapsedMs.toFixed(2),
-          })}
-        {/if}
-      </span>
+    <!-- Desktop: push-mode right drawer (preserves expanded state across toggles). Mobile: always visible below canvas. -->
+    <div class={rightOpen ? "block lg:flex lg:h-full lg:shrink-0" : "block lg:hidden"}>
+      <ResultsSidebar
+        {results}
+        {subtreeScoresList}
+        {searching}
+        {lastElapsedMs}
+        hasRoot={Boolean(rootChar)}
+        hasValidationError={validation.errorNodes.size > 0}
+        activeDragIdx={dragState?.resultIdx ?? null}
+        {objective}
+        onStartDrag={startResultDrag}
+        onOpenModal={openResultModal}
+        onCopyResult={copyResultByIdx}
+        onAbortSearch={abortCurrentSearch}
+        onClose={() => onCloseRight?.()}
+      />
     </div>
-  </section>
-
-  <!-- Results Grid -->
-  {#if results.length > 0}
-    <section class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-      {#each results as item, idx (`${item.score}-${item.assignment.join("|")}-${idx}`)}
-        {@const rm = rankMeta(item.score)}
-        <button
-          type="button"
-          class="flex flex-col gap-2 rounded-xl border border-slate-200 bg-white p-3 text-left transition hover:border-cyan-500 hover:shadow-md dark:border-slate-800 dark:bg-slate-900"
-          onclick={() => openDetail(item)}
-        >
-          <div class="flex items-center justify-between border-b border-slate-100 pb-1.5 dark:border-slate-800">
-            <span class="text-xs text-slate-500">#{idx + 1}</span>
-            <span class="text-sm font-bold">
-              <span class={rm.cls}>{rm.symbol}</span> : {item.score}
-            </span>
-          </div>
-          <div class="grid grid-cols-3 gap-1 text-[11px]">
-            <div class="row-span-4 flex items-center justify-center rounded bg-slate-100 px-1 py-2 text-center font-semibold dark:bg-slate-800">
-              {appBridge.trChara(item.assignment[0])}
-            </div>
-            <div class="row-span-2 flex items-center justify-center rounded bg-cyan-50 px-1 py-1 text-center font-medium dark:bg-cyan-950/40">
-              {appBridge.trChara(item.assignment[1])}
-            </div>
-            <div class="truncate rounded bg-slate-50 px-1.5 py-0.5 text-center dark:bg-slate-800/60">
-              {appBridge.trChara(item.assignment[3])}
-            </div>
-            <div class="truncate rounded bg-slate-50 px-1.5 py-0.5 text-center dark:bg-slate-800/60">
-              {appBridge.trChara(item.assignment[4])}
-            </div>
-            <div class="row-span-2 flex items-center justify-center rounded bg-cyan-50 px-1 py-1 text-center font-medium dark:bg-cyan-950/40">
-              {appBridge.trChara(item.assignment[2])}
-            </div>
-            <div class="truncate rounded bg-slate-50 px-1.5 py-0.5 text-center dark:bg-slate-800/60">
-              {appBridge.trChara(item.assignment[5])}
-            </div>
-            <div class="truncate rounded bg-slate-50 px-1.5 py-0.5 text-center dark:bg-slate-800/60">
-              {appBridge.trChara(item.assignment[6])}
-            </div>
-          </div>
-        </button>
-      {/each}
-    </section>
-  {/if}
+  </div>
 </div>
 
-<!-- Slot Selector Modal -->
-{#if activeModalSlot !== null}
-  {@const slotId = activeModalSlot}
-  <SlotModal
-    slotLabel={appBridge.tr(SLOT_NAME_I18N_KEYS[slotId])}
-    initialSpec={domainSlots[slotId] ?? null}
-    onApply={(spec) => applySlotDomain(slotId, spec)}
-    onClose={() => (activeModalSlot = null)}
+<!-- Unified Node Picker Modal (Single Char Search + Profile / Custom Pool) -->
+{#if activePickerNode !== null}
+  {@const nid = activePickerNode}
+  <NodePickerModal
+    nodeLabel={getNodeRoleLabel(nid, (k, p) => appBridge.tr(k, p))}
+    isRoot={nid === 1}
+    currentFixed={nid === 1 ? rootChar || null : (fixedSlots[nid] ?? null)}
+    currentDomain={nid === 1 ? null : (domainSlots[nid] ?? null)}
+    onSelectFixed={(c) => setNodeFixed(nid, c)}
+    onApplyDomain={(spec) => setNodeDomain(nid, spec)}
+    onClose={() => (activePickerNode = null)}
   />
 {/if}
 
-<!-- Lightbox Detail + Score Breakdown Modal -->
-{#if detailResult}
-  {@const res = detailResult}
-  {@const rm = rankMeta(res.score)}
+<!-- Large Graphical Detail Modal -->
+{#if modalDetail}
+  {@const md = modalDetail}
+  <ResultDetailModal
+    score={md.score}
+    assignment={md.assignment}
+    subtreeScores={md.subtreeScores}
+    initialSubtreeRoot={md.initialSubtreeRoot}
+    onCopyText={() => copyTreeText(md.score, md.assignment, md.subtreeScores)}
+    onClose={() => (modalDetail = null)}
+  />
+{/if}
+
+<!-- Floating Drag Ghost Pill -->
+{#if dragState}
+  {@const tokens = buildRankSummaryTokens(dragState.subtreeScores)}
+  {@const isTouchDrag = dragState.pointerType !== "mouse"}
+  {@const ghostLeft = isTouchDrag
+    ? Math.max(12, Math.min((typeof window !== "undefined" ? window.innerWidth : 400) - 180, dragState.x - 80))
+    : dragState.x + 14}
+  {@const ghostTop = isTouchDrag ? Math.max(8, dragState.y - 52) : dragState.y + 14}
   <div
-    class="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4"
-    role="dialog"
-    aria-modal="true"
-    tabindex="-1"
-    aria-label={appBridge.tr("lightbox.title_detail", {
-      title: appBridge.trChara(res.assignment[0]),
-    })}
-    onkeydown={onDetailKeydown}
-    onclick={(e) => {
-      if (e.target === e.currentTarget) closeDetail();
-    }}
+    class="pointer-events-none fixed z-50 flex items-center gap-2 rounded-lg border border-cyan-500 bg-white/95 px-3 py-1.5 text-xs shadow-xl dark:bg-slate-900/95"
+    style={`left:${ghostLeft}px;top:${ghostTop}px;`}
   >
-    <div class="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
-      <div class="mb-3 flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-800">
-        <h3 class="text-base font-bold">
-          <span class={rm.cls}>{rm.symbol}</span> : {res.score}
-        </h3>
-        <button
-          type="button"
-          class="text-sm opacity-70 hover:opacity-100"
-          aria-label={appBridge.tr("lightbox.close")}
-          onclick={closeDetail}
-        >
-          ✕
-        </button>
-      </div>
-
-      <div class="mb-4 grid grid-cols-3 gap-2 text-xs">
-        <div class="row-span-4 flex items-center justify-center rounded-lg bg-slate-100 p-2 text-center font-bold dark:bg-slate-800">
-          {appBridge.trChara(res.assignment[0])}
-        </div>
-        <div class="row-span-2 flex items-center justify-center rounded-lg bg-cyan-50 p-2 text-center font-semibold dark:bg-cyan-950/50">
-          {appBridge.trChara(res.assignment[1])}
-        </div>
-        <div class="rounded bg-slate-50 p-2 text-center dark:bg-slate-800/60">
-          {appBridge.trChara(res.assignment[3])}
-        </div>
-        <div class="rounded bg-slate-50 p-2 text-center dark:bg-slate-800/60">
-          {appBridge.trChara(res.assignment[4])}
-        </div>
-        <div class="row-span-2 flex items-center justify-center rounded-lg bg-cyan-50 p-2 text-center font-semibold dark:bg-cyan-950/50">
-          {appBridge.trChara(res.assignment[2])}
-        </div>
-        <div class="rounded bg-slate-50 p-2 text-center dark:bg-slate-800/60">
-          {appBridge.trChara(res.assignment[5])}
-        </div>
-        <div class="rounded bg-slate-50 p-2 text-center dark:bg-slate-800/60">
-          {appBridge.trChara(res.assignment[6])}
-        </div>
-      </div>
-
-      {#if detailBreakdown}
-        <div class="mb-4 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950">
-          <p class="mb-2 font-bold">
-            {appBridge.tr("detail.breakdown_header", {
-              base: detailBreakdown.baseCompat,
-              bonus: detailBreakdown.raceBonusTotal,
-              total: detailBreakdown.total,
-            })}
-          </p>
-          <div class="grid grid-cols-2 gap-1 text-[11px] text-slate-600 dark:text-slate-400">
-            <span>{appBridge.tr("detail.pair_c_p1", { score: detailBreakdown.childParent1 })}</span>
-            <span>{appBridge.tr("detail.pair_c_p2", { score: detailBreakdown.childParent2 })}</span>
-            <span>{appBridge.tr("detail.pair_p1_p2", { score: detailBreakdown.parent1Parent2 })}</span>
-            <span>{appBridge.tr("detail.pair_c_p1_g1", { score: detailBreakdown.leftGrand1 })}</span>
-            <span>{appBridge.tr("detail.pair_c_p1_g2", { score: detailBreakdown.leftGrand2 })}</span>
-            <span>{appBridge.tr("detail.pair_c_p2_g3", { score: detailBreakdown.rightGrand3 })}</span>
-            <span>{appBridge.tr("detail.pair_c_p2_g4", { score: detailBreakdown.rightGrand4 })}</span>
-          </div>
-          {#if detailBreakdown.racePairs.some((p) => p.commonRaces.length > 0)}
-            <div class="mt-2 border-t border-slate-200 pt-2 dark:border-slate-800">
-              <p class="mb-1 font-semibold">{appBridge.tr("detail.common_g1_title")}</p>
-              <ul class="space-y-1 text-[11px]">
-                {#each detailBreakdown.racePairs as rp}
-                  {#if rp.commonRaces.length > 0}
-                    <li>
-                      <span class="font-medium">
-                        {appBridge.trChara(rp.pair[0])} × {appBridge.trChara(rp.pair[1])}
-                        (+{rp.bonus}):
-                      </span>
-                      <span class="text-slate-500">
-                        {rp.commonRaces.map((r) => appBridge.trRace(r)).join(", ")}
-                      </span>
-                    </li>
-                  {/if}
-                {/each}
-              </ul>
-            </div>
-          {/if}
-        </div>
-      {/if}
-
-      <div class="flex flex-wrap justify-end gap-2">
-        <button
-          type="button"
-          class="rounded border border-slate-300 px-3 py-1.5 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-          onclick={() => copyResultText(res)}
-        >
-          {appBridge.tr("detail.copy_text")}
-        </button>
-        <button
-          type="button"
-          class="rounded border border-cyan-600 px-3 py-1.5 text-xs text-cyan-700 hover:bg-cyan-50 dark:text-cyan-400 dark:hover:bg-cyan-950"
-          onclick={() => loadResultIntoBoard(res)}
-        >
-          {appBridge.tr("detail.load_to_board")}
-        </button>
-        <button
-          type="button"
-          class="rounded bg-slate-800 px-4 py-1.5 text-xs font-semibold text-white hover:bg-slate-700"
-          onclick={closeDetail}
-        >
-          {appBridge.tr("lightbox.close")}
-        </button>
-      </div>
-    </div>
+    <span class="font-semibold text-slate-400">#{dragState.resultIdx + 1}</span>
+    <span class="font-extrabold tabular-nums text-slate-900 dark:text-slate-100">
+      {dragState.result.score}
+    </span>
+    <span class="flex items-center gap-0.5 font-bold">
+      {#each tokens as tok, i (i)}
+        <span class={tok.cls}>
+          {tok.symbol}{#if tok.count !== undefined}<span class="text-[10px]">×{tok.count}</span>{/if}
+        </span>
+      {/each}
+    </span>
+    {#if dragState.targetNodeId !== null}
+      <span class="rounded bg-cyan-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+        → {getNodeRoleLabel(dragState.targetNodeId, (k, p) => appBridge.tr(k, p))}
+      </span>
+    {/if}
   </div>
 {/if}
