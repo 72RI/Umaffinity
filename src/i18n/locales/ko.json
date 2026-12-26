@@ -318,7 +318,10 @@
     "mode.return_to_default": "기본으로 돌아가기",
     "mode.return_to_default_tip": "기본 7노드 계승 탐색 UI로 돌아갑니다",
     "toast.extend_share_query": "이 공유 URL에는 확장 모드 전용 조건(깊이 3 이상 / 탐색 우선)이 포함되어 있습니다.",
-    "toast.open_in_extend": "확장 모드로 열기"
+    "toast.open_in_extend": "확장 모드로 열기",
+    "sidebar.resize_handle_aria": "드래그하여 사이드바 너비 조절(더블클릭으로 기본값 복원)",
+    "tree.preview_fit": "전체 맞춤",
+    "tree.preview_actual": "100%"
   },
   "data": {
     "chara": {

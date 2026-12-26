@@ -12,6 +12,8 @@
   import { appBridge } from "../../lib/appState.svelte";
   import type { SlotDomainSpec } from "../../store";
   import {
+    computeTreeLayoutMetrics,
+    getCompactNodeRoleLabel,
     getNodeRoleLabel,
     isVerticalWritingLocale,
     rankVisual,
@@ -64,6 +66,7 @@
   let containerWidth = $state(900);
   let zoomMode = $state<"auto" | number>("auto");
   let isPanning = $state(false);
+  let hoveredNodeId = $state<TreeNodeId | null>(null);
   let panStart: { x: number; y: number; scrollLeft: number; scrollTop: number; pointerId: number } | null = null;
   let pinchState: { startDist: number; startZoom: number; lastMidX: number; lastMidY: number } | null = null;
   let hasUserInteracted = false;
@@ -127,24 +130,34 @@
 
   const useVerticalText = $derived(isVerticalWritingLocale(appBridge.snap.locale));
 
-  // Portrait node dimensions: depth 2 = 344px (fits smartphones at 100%), depth 4 = 1256px (fits desktop at 100%)!
-  const LEAF_STEP = 76;
-  const CARD_W = 68;
-  const CARD_H = 130;
-  const ROW_GAP = 26;
-  const ROW_STEP = CARD_H + ROW_GAP;
-  const PAD_X = 20;
-  const PAD_Y = 26;
-
+  // Hybrid adaptive geometry (Option 3):
+  // - Depth 2-4 CJK matches English/Korean (54px) with auto-computed gap from containerWidth.
+  // - Depth 5 CJK uses 36px linear midpoint; Depth 6 CJK scales 18..24px on wide viewports.
   const nodeCount = $derived(getNodeCountForDepth(depth));
   const subtreeCount = $derived(getSubtreeCountForDepth(depth));
-  const logicalW = $derived(Math.pow(2, depth) * LEAF_STEP + PAD_X * 2);
-  const logicalH = $derived((depth + 1) * CARD_H + depth * ROW_GAP + PAD_Y * 2);
+  const layout = $derived(
+    computeTreeLayoutMetrics({
+      depth,
+      containerWidth,
+      vertical: useVerticalText,
+      compact: false,
+    }),
+  );
+  const cardW = $derived(layout.cardW);
+  const leafStep = $derived(layout.leafStep);
+  const cardH = $derived(layout.cardH);
+  const rowGap = $derived(layout.rowGap);
+  const rowStep = $derived(cardH + rowGap);
+  const padX = $derived(layout.padX);
+  const padY = $derived(layout.padY);
+  const logicalW = $derived(layout.logicalW);
+  const logicalH = $derived(layout.logicalH);
+  const centerLineX = $derived(layout.centerLineX);
 
   const effectiveZoom = $derived.by(() => {
     if (typeof zoomMode === "number") return zoomMode;
     if (logicalW <= containerWidth - 16) return 1;
-    return Math.max(0.65, Math.min(1, (containerWidth - 16) / logicalW));
+    return Math.max(0.35, Math.min(1, (containerWidth - 16) / logicalW));
   });
 
   const scaledW = $derived(Math.ceil(logicalW * effectiveZoom));
@@ -284,12 +297,12 @@
   function nodeCenterX(nodeId: number): number {
     const d = getNodeDepth(nodeId);
     const idx = getNodeIndexInLevel(nodeId);
-    const span = Math.pow(2, depth - d) * LEAF_STEP;
-    return PAD_X + (idx + 0.5) * span;
+    const span = Math.pow(2, depth - d) * leafStep;
+    return padX + (idx + 0.5) * span + (layout.gap < 0 ? 0.5 : 0);
   }
 
   function nodeTopY(nodeId: number): number {
-    return PAD_Y + getNodeDepth(nodeId) * ROW_STEP;
+    return padY + getNodeDepth(nodeId) * rowStep;
   }
 
   function getFixedFor(nodeId: number): string | null {
@@ -315,6 +328,35 @@
     }
     return appBridge.tr("search.slot_label_custom", { count: resolved.length });
   }
+
+  const hoveredChara = $derived(
+    hoveredNodeId !== null && !domainSlots[hoveredNodeId]
+      ? getFixedFor(hoveredNodeId)
+      : null,
+  );
+
+  const hoveredLineageNodes = $derived.by(() => {
+    const set = new Set<TreeNodeId>();
+    if (hoveredNodeId === null || isDraggingResult) return set;
+    // Include ancestors up to root
+    let cur = hoveredNodeId;
+    while (cur >= 1) {
+      set.add(cur);
+      cur = cur >> 1;
+    }
+    // Include immediate depth-2 subtree rooted at hovered node (when present)
+    if (hoveredNodeId <= subtreeCount) {
+      const p1 = hoveredNodeId * 2;
+      const p2 = p1 + 1;
+      set.add(p1);
+      set.add(p2);
+      set.add(p1 * 2);
+      set.add(p1 * 2 + 1);
+      set.add(p2 * 2);
+      set.add(p2 * 2 + 1);
+    }
+    return set;
+  });
 
   // Smooth mouse drag-to-pan on empty canvas background
   function onCanvasPointerDown(e: PointerEvent): void {
@@ -350,11 +392,13 @@
       d: string;
       isDrop: boolean;
       isError: boolean;
+      isHover: boolean;
     }> = [];
     for (let u = 1; u < firstLeaf; u++) {
       const px = nodeCenterX(u);
-      const py = nodeTopY(u) + CARD_H;
-      const midY = py + ROW_GAP / 2;
+      const py = nodeTopY(u) + cardH;
+      // Place horizontal fork near the bottom of rowGap so stem-centered score pills sit cleanly above it
+      const midY = py + rowGap - 7;
       for (const child of [u * 2, u * 2 + 1]) {
         const cx = nodeCenterX(child);
         const cy = nodeTopY(child);
@@ -363,6 +407,7 @@
           d: `M ${px} ${py} V ${midY} H ${cx} V ${cy}`,
           isDrop: dropPreviewNodes.has(u) && dropPreviewNodes.has(child),
           isError: errorNodes.has(u) && errorNodes.has(child),
+          isHover: hoveredLineageNodes.has(u) && hoveredLineageNodes.has(child),
         });
       }
     }
@@ -373,15 +418,21 @@
     const list: Array<{
       id: number;
       depth: number;
+      idxInLevel: number;
       x: number;
       y: number;
+      isAltPair: boolean;
     }> = [];
     for (let id = 1; id <= nodeCount; id++) {
+      const d = getNodeDepth(id);
+      const idxInLevel = getNodeIndexInLevel(id);
       list.push({
         id,
-        depth: getNodeDepth(id),
-        x: nodeCenterX(id) - CARD_W / 2,
+        depth: d,
+        idxInLevel,
+        x: nodeCenterX(id) - cardW / 2,
         y: nodeTopY(id),
+        isAltPair: d >= 2 && Math.floor(idxInLevel / 2) % 2 === 1,
       });
     }
     return list;
@@ -451,13 +502,25 @@
           class="relative origin-top-left"
           style={`width:${logicalW}px;height:${logicalH}px;transform:scale(${effectiveZoom});`}
         >
-          <!-- Orthogonal SVG Connector Lines -->
+          <!-- Orthogonal SVG Connector Lines & Center Lineage Guide -->
           <svg
             class="pointer-events-none absolute inset-0"
             width={logicalW}
             height={logicalH}
             viewBox={`0 0 ${logicalW} ${logicalH}`}
           >
+            {#if depth >= 3}
+              <line
+                x1={centerLineX + (layout.gap < 0 ? 0.5 : 0)}
+                y1={padY + cardH + rowGap}
+                x2={centerLineX + (layout.gap < 0 ? 0.5 : 0)}
+                y2={logicalH - padY}
+                stroke="currentColor"
+                stroke-width="1"
+                stroke-dasharray="3 4"
+                class="text-slate-300/70 dark:text-slate-700/70"
+              />
+            {/if}
             {#each connectors as c (c.id)}
               <path
                 d={c.d}
@@ -467,104 +530,140 @@
                   ? "text-cyan-500 dark:text-cyan-400"
                   : c.isError
                     ? "text-rose-500"
-                    : "text-slate-300 dark:text-slate-700"}
-                stroke-width={c.isDrop ? 2.5 : 1.5}
+                    : c.isHover
+                      ? "text-cyan-500 dark:text-cyan-400"
+                      : hoveredNodeId !== null && !isDraggingResult
+                        ? "text-slate-200 dark:text-slate-800"
+                        : "text-slate-300 dark:text-slate-700"}
+                stroke-width={c.isDrop ? 2.5 : c.isHover ? 2 : 1.25}
                 stroke-dasharray={c.isDrop ? "5 3" : undefined}
               />
             {/each}
           </svg>
 
-          <!-- Portrait Node Cards -->
+          <!-- Zero-Margin Compressed Portrait Node Cards -->
           {#each nodes as nd (nd.id)}
             {@const fixed = getFixedFor(nd.id)}
             {@const domain = getDomainFor(nd.id)}
-            {@const hasValue = Boolean(fixed || domain)}
             {@const isErr = errorNodes.has(nd.id)}
             {@const isDropRoot = dropTargetNodeId === nd.id}
             {@const isDropSub = dropPreviewNodes.has(nd.id)}
+            {@const isSameChara = Boolean(hoveredChara && !domain && fixed === hoveredChara && nd.id !== hoveredNodeId)}
+            {@const isHovered = hoveredNodeId === nd.id && !isDraggingResult}
             {@const liveScore = nd.id <= subtreeCount ? liveSubtreeScores[nd.id] : undefined}
             {@const rm = liveScore !== undefined ? rankVisual(liveScore) : null}
             {@const roleLabel = getNodeRoleLabel(nd.id, (k, p) => appBridge.tr(k, p))}
+            {@const compactRole = getCompactNodeRoleLabel(nd.id, (k, p) => appBridge.tr(k, p), useVerticalText)}
+            {@const displayedRole = layout.useFullRoleLabel ? roleLabel : compactRole}
+            {@const dispName = fixed ? appBridge.trChara(fixed) : ""}
             {@const neededDepth = isDropRoot ? nd.depth + draggingResultDepth : depth}
+            {@const tooltip = `${roleLabel}${domain ? `: ${formatDomainBadge(domain)}` : fixed ? `: ${dispName}` : ""}${rm && liveScore !== undefined ? ` (${rm.symbol}${liveScore})` : ""}`}
+            {@const shapeCls = layout.useFullRoleLabel
+              ? "rounded-md px-0.5 py-0.5"
+              : layout.gap >= 0
+                ? "rounded-[3px] px-0 py-0.5"
+                : "rounded-[2px] px-0 py-0.5"}
 
             <div
+              role="group"
+              aria-label={tooltip}
               data-tree-node-id={nd.id}
-              class={`group absolute flex cursor-default flex-col items-center justify-between rounded-lg border p-1 text-center transition select-none ${
+              onpointerenter={() => (hoveredNodeId = nd.id)}
+              onpointerleave={() => {
+                if (hoveredNodeId === nd.id) hoveredNodeId = null;
+              }}
+              class={`group absolute flex cursor-default flex-col items-center border text-center transition-colors select-none ${shapeCls} ${
                 isDropRoot
-                  ? "z-20 border-cyan-500 bg-cyan-100/95 ring-2 ring-cyan-500 shadow-lg dark:bg-cyan-900/80"
+                  ? "z-30 border-cyan-500 bg-cyan-100/95 ring-2 ring-cyan-500 shadow-lg dark:bg-cyan-900/80"
                   : isDropSub
-                    ? "z-10 border-dashed border-cyan-500 bg-cyan-50/90 dark:bg-cyan-950/60"
+                    ? "z-20 border-dashed border-cyan-500 bg-cyan-50/90 dark:bg-cyan-950/60"
                     : isErr
-                      ? "border-rose-500 bg-rose-50 ring-1 ring-rose-400 dark:bg-rose-950/50"
-                      : domain
-                        ? "border-cyan-500/80 bg-cyan-50/80 hover:border-cyan-600 dark:border-cyan-700 dark:bg-cyan-950/40"
-                        : fixed
-                          ? nd.depth === 0
-                            ? "border-cyan-600 bg-white shadow-sm hover:border-cyan-500 dark:border-cyan-600 dark:bg-slate-900"
-                            : "border-slate-400 bg-white shadow-sm hover:border-cyan-500 dark:border-slate-600 dark:bg-slate-900"
-                          : nd.depth === 0
-                            ? "border-dashed border-cyan-400 bg-white/90 hover:border-cyan-600 dark:border-cyan-700 dark:bg-slate-900/90"
-                            : "border-slate-200 bg-white/85 hover:border-cyan-400 dark:border-slate-800 dark:bg-slate-900/75"
+                      ? "z-20 border-rose-500 bg-rose-50 ring-1 ring-rose-400 dark:bg-rose-950/50"
+                      : isSameChara
+                        ? "z-20 border-amber-500 bg-amber-50/95 ring-2 ring-amber-400/90 dark:border-amber-400 dark:bg-amber-950/60"
+                        : isHovered
+                          ? "z-20 border-cyan-500 bg-cyan-50/70 shadow-sm dark:border-cyan-400 dark:bg-cyan-950/40"
+                          : domain
+                            ? "z-10 border-cyan-500/80 bg-cyan-50/85 hover:z-20 hover:border-cyan-600 dark:border-cyan-700 dark:bg-cyan-950/45"
+                            : fixed
+                              ? nd.depth === 0
+                                ? "z-10 border-cyan-600 bg-white shadow-xs hover:z-20 hover:border-cyan-500 dark:border-cyan-600 dark:bg-slate-900"
+                                : nd.isAltPair
+                                  ? "border-slate-300 bg-slate-100/90 hover:z-20 hover:border-cyan-500 dark:border-slate-700 dark:bg-slate-800/80"
+                                  : "border-slate-300 bg-white hover:z-20 hover:border-cyan-500 dark:border-slate-700 dark:bg-slate-900"
+                              : nd.depth === 0
+                                ? "z-10 border-dashed border-cyan-400 bg-white/95 hover:z-20 hover:border-cyan-600 dark:border-cyan-700 dark:bg-slate-900/95"
+                                : nd.isAltPair
+                                  ? "border-slate-200 bg-slate-100/70 hover:z-20 hover:border-cyan-400 dark:border-slate-800 dark:bg-slate-800/40"
+                                  : "border-slate-200 bg-white/90 hover:z-20 hover:border-cyan-400 dark:border-slate-800 dark:bg-slate-900/75"
               }`}
-              style={`left:${nd.x}px;top:${nd.y}px;width:${CARD_W}px;height:${CARD_H}px;`}
+              style={`left:${nd.x}px;top:${nd.y}px;width:${cardW}px;height:${cardH}px;`}
+              title={tooltip}
             >
-              <!-- Top Strip: Role Label + Clear Button -->
-              <div class="flex w-full shrink-0 items-center justify-between gap-0.5 leading-none">
-                <span
-                  class={`min-w-0 flex-1 truncate text-[9.5px] font-bold ${
-                    hasValue ? "text-left" : "text-center"
-                  } ${
-                    nd.depth === 0
-                      ? "text-cyan-700 dark:text-cyan-400"
-                      : "text-slate-500 dark:text-slate-400"
-                  }`}
-                >
-                  {roleLabel}
-                </span>
-                {#if hasValue && !isDraggingResult}
-                  <button
-                    type="button"
-                    class="shrink-0 rounded px-0.5 text-[10px] leading-none text-slate-400 opacity-70 transition hover:bg-slate-200/80 hover:text-rose-600 hover:opacity-100 dark:hover:bg-slate-800"
-                    aria-label={appBridge.tr("picker.clear_node")}
-                    title={appBridge.tr("picker.clear_node")}
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      onNodeClear(nd.id);
-                    }}
-                  >
-                    ×
-                  </button>
-                {/if}
-              </div>
+              <!-- Adaptive Role Strip (full label when cardW >= 34px, compact number otherwise) -->
+              <span
+                class={`w-full shrink-0 truncate text-center font-bold leading-[1.1] tabular-nums ${
+                  layout.useFullRoleLabel
+                    ? "text-[9px]"
+                    : useVerticalText
+                      ? "text-[7.5px] tracking-tighter"
+                      : "text-[9px]"
+                } ${
+                  nd.depth === 0
+                    ? "text-cyan-700 dark:text-cyan-400"
+                    : "text-slate-500 dark:text-slate-400"
+                }`}
+              >
+                {displayedRole}
+              </span>
 
-              <!-- Middle Clickable Body: Vertical CJK (ja/zh-TW/zh-CN) or Horizontal Multi-line (en/ko) -->
+              <!-- Floating Clear Button (zero interior width cost) -->
+              {#if (fixed || domain) && !isDraggingResult}
+                <button
+                  type="button"
+                  class="absolute -right-1.5 -top-1.5 z-30 flex h-3.5 w-3.5 items-center justify-center rounded-full border border-slate-300 bg-white text-[9px] font-bold leading-none text-slate-500 opacity-0 shadow-sm transition hover:border-rose-400 hover:bg-rose-50 hover:text-rose-600 group-focus-within:opacity-100 group-hover:opacity-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-rose-950 dark:hover:text-rose-300"
+                  aria-label={appBridge.tr("picker.clear_node")}
+                  title={appBridge.tr("picker.clear_node")}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    onNodeClear(nd.id);
+                  }}
+                >
+                  ×
+                </button>
+              {/if}
+
+              <!-- Clickable Character Body: Tight Vertical CJK or Multi-line Horizontal -->
               <button
                 type="button"
-                class="flex min-h-0 w-full flex-1 cursor-pointer items-center justify-center overflow-hidden px-0.5 py-0.5 focus:outline-none"
+                class="flex min-h-0 w-full flex-1 cursor-pointer items-center justify-center overflow-hidden p-0 focus:outline-none"
                 onclick={() => onNodeClick(nd.id)}
               >
                 {#if domain}
-                  <span
-                    class="line-clamp-5 w-full break-words text-center text-[9.5px] font-semibold leading-tight text-cyan-800 dark:text-cyan-200"
-                    title={formatDomainBadge(domain)}
-                  >
-                    {formatDomainBadge(domain)}
-                  </span>
-                {:else if fixed}
-                  {@const dispName = appBridge.trChara(fixed)}
                   {#if useVerticalText}
                     <span
-                      class="max-h-full overflow-hidden text-[11px] font-bold leading-[1.12] tracking-tight text-slate-900 dark:text-slate-100"
+                      class="max-h-full overflow-hidden whitespace-nowrap text-[9.5px] font-semibold leading-none tracking-tight text-cyan-800 dark:text-cyan-200"
                       style="writing-mode: vertical-rl; text-orientation: mixed;"
-                      title={dispName}
+                    >
+                      {formatDomainBadge(domain)}
+                    </span>
+                  {:else}
+                    <span class="line-clamp-5 w-full break-words text-center text-[9px] font-semibold leading-tight text-cyan-800 dark:text-cyan-200">
+                      {formatDomainBadge(domain)}
+                    </span>
+                  {/if}
+                {:else if fixed}
+                  {#if useVerticalText}
+                    <span
+                      class={`max-h-full overflow-hidden whitespace-nowrap font-bold leading-none tracking-tight text-slate-900 dark:text-slate-100 ${
+                        layout.useFullRoleLabel ? "text-[12px]" : "text-[11px]"
+                      }`}
+                      style="writing-mode: vertical-rl; text-orientation: mixed;"
                     >
                       {dispName}
                     </span>
                   {:else}
-                    <span
-                      class="line-clamp-5 w-full break-words text-center text-[10px] font-bold leading-tight text-slate-900 dark:text-slate-100"
-                      title={dispName}
-                    >
+                    <span class="line-clamp-5 w-full break-words text-center text-[9.5px] font-bold leading-tight text-slate-900 dark:text-slate-100">
                       {dispName}
                     </span>
                   {/if}
@@ -572,27 +671,31 @@
                   {@const placeholder =
                     nd.depth === 0
                       ? appBridge.tr("tree.pick_child")
-                      : appBridge.tr("common.unselected")}
+                      : useVerticalText && !layout.useFullRoleLabel
+                        ? "未"
+                        : appBridge.tr("common.unselected")}
                   {#if useVerticalText}
                     <span
-                      class="max-h-full overflow-hidden text-[10px] leading-none text-slate-400 dark:text-slate-500"
+                      class={`max-h-full overflow-hidden whitespace-nowrap leading-none text-slate-300 dark:text-slate-600 ${
+                        layout.useFullRoleLabel ? "text-[10.5px]" : "text-[9.5px]"
+                      }`}
                       style="writing-mode: vertical-rl; text-orientation: mixed;"
                     >
                       {placeholder}
                     </span>
                   {:else}
-                    <span class="line-clamp-3 w-full break-words text-center text-[9.5px] leading-tight text-slate-400 dark:text-slate-500">
+                    <span class="line-clamp-3 w-full break-words text-center text-[8.5px] leading-tight text-slate-400 dark:text-slate-500">
                       {placeholder}
                     </span>
                   {/if}
                 {/if}
               </button>
 
-              <!-- Bottom Strip: Live Subtree Score Badge (if completed 7-node subtree) -->
+              <!-- Stem-Centered Floating Subtree Score Pill (never truncated even on 18px cards) -->
               {#if rm && liveScore !== undefined}
                 <button
                   type="button"
-                  class={`w-full shrink-0 cursor-pointer truncate rounded border px-1 py-0.5 text-center text-[9px] font-bold leading-none transition hover:opacity-80 ${rm.badgeCls}`}
+                  class={`absolute left-1/2 top-[calc(100%+2px)] z-15 -translate-x-1/2 cursor-pointer whitespace-nowrap rounded border px-1 py-[1px] text-[9px] font-bold leading-none shadow-xs transition hover:z-30 hover:opacity-85 tabular-nums ${rm.badgeCls}`}
                   title={appBridge.tr("tree.live_subtree_tip", {
                     slot: roleLabel,
                     score: liveScore,

@@ -318,7 +318,10 @@
     "mode.return_to_default": "返回默认",
     "mode.return_to_default_tip": "返回标准的 7 节点继承搜索界面",
     "toast.extend_share_query": "此分享链接包含扩展模式专用条件（深度 3 以上／搜索优先）。",
-    "toast.open_in_extend": "在扩展模式中打开"
+    "toast.open_in_extend": "在扩展模式中打开",
+    "sidebar.resize_handle_aria": "拖动以调整侧边栏宽度（双击重置为默认宽度）",
+    "tree.preview_fit": "适应宽度",
+    "tree.preview_actual": "100%"
   },
   "data": {
     "chara": {

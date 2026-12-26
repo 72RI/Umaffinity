@@ -318,7 +318,10 @@
     "mode.return_to_default": "デフォルトに戻す",
     "mode.return_to_default_tip": "標準の7ノード継承探索UIへ戻ります",
     "toast.extend_share_query": "この共有URLには拡張モード専用条件（深さ3以上／探索優先）が含まれています。",
-    "toast.open_in_extend": "拡張モードで開く"
+    "toast.open_in_extend": "拡張モードで開く",
+    "sidebar.resize_handle_aria": "ドラッグしてサイドバー幅を変更（ダブルクリックで初期幅に戻す）",
+    "tree.preview_fit": "全体表示",
+    "tree.preview_actual": "100%"
   },
   "data": {
     "chara": {},

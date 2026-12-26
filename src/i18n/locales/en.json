@@ -318,7 +318,10 @@
     "mode.return_to_default": "Back to Default",
     "mode.return_to_default_tip": "Return to the default 7-node inheritance search UI",
     "toast.extend_share_query": "This shared URL includes Extended Mode options (depth 3+ or priority mode).",
-    "toast.open_in_extend": "Open in Extended Mode"
+    "toast.open_in_extend": "Open in Extended Mode",
+    "sidebar.resize_handle_aria": "Drag to resize sidebar width (double-click to reset)",
+    "tree.preview_fit": "Fit",
+    "tree.preview_actual": "100%"
   },
   "data": {
     "chara": {

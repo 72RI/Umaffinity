@@ -318,7 +318,10 @@
     "mode.return_to_default": "返回預設",
     "mode.return_to_default_tip": "返回標準的 7 節點繼承探索介面",
     "toast.extend_share_query": "此分享網址包含擴充模式專用條件（深度 3 以上／探索優先）。",
-    "toast.open_in_extend": "以擴充模式開啟"
+    "toast.open_in_extend": "以擴充模式開啟",
+    "sidebar.resize_handle_aria": "拖曳以調整側邊欄寬度（雙擊重設為預設寬度）",
+    "tree.preview_fit": "自動符合",
+    "tree.preview_actual": "100%"
   },
   "data": {
     "chara": {
