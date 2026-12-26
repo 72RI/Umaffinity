@@ -16,7 +16,7 @@
     score: number;
     assignment: readonly string[];
     subtreeScores: readonly number[];
-    initialSubtreeRoot?: number;
+    initialSubtreeRoot?: number | null;
     onCopyText: () => void;
     onClose: () => void;
   }
@@ -25,7 +25,7 @@
     score,
     assignment,
     subtreeScores,
-    initialSubtreeRoot = 1,
+    initialSubtreeRoot = null,
     onCopyText,
     onClose,
   }: Props = $props();
@@ -34,13 +34,16 @@
   const subtreeCount = $derived(getSubtreeCountForDepth(depth));
   const summaryTokens = $derived(buildRankSummaryTokens(subtreeScores));
 
-  let selectedSubtreeRoot = $state(1);
+  let selectedSubtreeRoot = $state<number | null>(null);
   let breakdown = $state<DeepScoreBreakdown | null>(null);
   let loading = $state(false);
   let reqSeq = 0;
 
   $effect(() => {
-    selectedSubtreeRoot = Math.max(1, Math.min(subtreeCount, initialSubtreeRoot));
+    selectedSubtreeRoot =
+      initialSubtreeRoot === null
+        ? null
+        : Math.max(1, Math.min(subtreeCount, initialSubtreeRoot));
   });
 
   $effect(() => {
@@ -130,13 +133,12 @@
 
     <!-- Scrollable Content -->
     <div class="flex-1 space-y-3 overflow-y-auto p-3 sm:p-4">
-      <!-- Graphical Top-Down Pedigree Tree -->
+      <!-- Graphical Top-Down Pedigree Tree (single outer modal scroll, no nested vertical scrollbar) -->
       <GraphicalPedigreePreview
         {assignment}
         {subtreeScores}
         selectedSubtreeRoot={selectedSubtreeRoot}
         compact={false}
-        maxHeightClass="max-h-[70dvh]"
         onSelectSubtree={(id) => (selectedSubtreeRoot = id)}
       />
 
@@ -165,7 +167,9 @@
                       ? "border-cyan-600 bg-cyan-50 font-bold text-cyan-800 dark:bg-cyan-950/70 dark:text-cyan-200"
                       : "border-slate-200 bg-white hover:border-cyan-400 dark:border-slate-800 dark:bg-slate-900"
                   }`}
-                  onclick={() => (selectedSubtreeRoot = st.rootNodeId)}
+                  onclick={() =>
+                    (selectedSubtreeRoot =
+                      selectedSubtreeRoot === st.rootNodeId ? null : st.rootNodeId)}
                 >
                   <span class="text-slate-500 dark:text-slate-400">
                     {getNodeRoleLabel(st.rootNodeId, (k, p) => appBridge.tr(k, p))}

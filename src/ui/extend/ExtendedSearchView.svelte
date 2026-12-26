@@ -95,7 +95,7 @@
     score: number;
     assignment: string[];
     subtreeScores: number[];
-    initialSubtreeRoot: number;
+    initialSubtreeRoot: number | null;
   } | null>(null);
 
   // Unified pointer-event Drag & Drop state (Sidebar -> TreeCanvas arbitrary node)
@@ -654,7 +654,7 @@
     }
   }
 
-  function openResultModal(idx: number, initialSubtreeRoot = 1): void {
+  function openResultModal(idx: number, initialSubtreeRoot: number | null = null): void {
     const item = results[idx];
     if (!item) return;
     modalDetail = {

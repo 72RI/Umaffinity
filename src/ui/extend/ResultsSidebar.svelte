@@ -26,7 +26,7 @@
     activeDragIdx: number | null;
     objective?: SearchObjective;
     onStartDrag: (idx: number, point: DragStartPoint) => void;
-    onOpenModal: (idx: number, initialSubtreeRoot?: number) => void;
+    onOpenModal: (idx: number, initialSubtreeRoot?: number | null) => void;
     onCopyResult: (idx: number) => void;
     onAbortSearch: () => void;
     onClose?: () => void;
@@ -49,10 +49,87 @@
   }: Props = $props();
 
   let expandedSet = $state<Set<number>>(new Set());
-  let selectedSubtreeByIdx = $state<Record<number, number>>({});
+  let selectedSubtreeByIdx = $state<Record<number, number | null>>({});
   let breakdownByIdx = $state<Record<number, DeepScoreBreakdown>>({});
   let loadingBreakdown = $state<Set<number>>(new Set());
   let resultsGeneration = 0;
+
+  // Desktop draggable sidebar width (persisted in localStorage)
+  const SIDEBAR_WIDTH_KEY = "umaffinity:results_sidebar_width";
+  const DEFAULT_SIDEBAR_W = 384;
+  const MIN_SIDEBAR_W = 280;
+  const MAX_SIDEBAR_RATIO = 0.75;
+
+  function maxSidebarWidth(): number {
+    if (typeof window === "undefined") return 960;
+    return Math.max(420, Math.floor(window.innerWidth * MAX_SIDEBAR_RATIO));
+  }
+
+  function clampSidebarWidth(w: number): number {
+    return Math.round(Math.max(MIN_SIDEBAR_W, Math.min(maxSidebarWidth(), w)));
+  }
+
+  function loadInitialSidebarWidth(): number {
+    if (typeof window === "undefined") return DEFAULT_SIDEBAR_W;
+    try {
+      const raw = window.localStorage.getItem(SIDEBAR_WIDTH_KEY);
+      if (raw) {
+        const parsed = Number.parseInt(raw, 10);
+        if (Number.isFinite(parsed)) return clampSidebarWidth(parsed);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return clampSidebarWidth(DEFAULT_SIDEBAR_W);
+  }
+
+  function saveSidebarWidth(w: number): void {
+    if (typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(SIDEBAR_WIDTH_KEY, String(w));
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+
+  let sidebarWidth = $state(loadInitialSidebarWidth());
+  let isResizing = $state(false);
+  let resizeStart: { x: number; width: number; pointerId: number } | null = null;
+
+  function onResizePointerDown(e: PointerEvent): void {
+    if (e.pointerType !== "mouse" && e.pointerType !== "pen") return;
+    if (e.button !== 0) return;
+    e.preventDefault();
+    resizeStart = { x: e.clientX, width: sidebarWidth, pointerId: e.pointerId };
+    isResizing = true;
+    (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
+  }
+
+  function onResizePointerMove(e: PointerEvent): void {
+    if (!resizeStart || e.pointerId !== resizeStart.pointerId) return;
+    sidebarWidth = clampSidebarWidth(resizeStart.width + (resizeStart.x - e.clientX));
+  }
+
+  function onResizePointerUp(e: PointerEvent): void {
+    if (!resizeStart || e.pointerId !== resizeStart.pointerId) return;
+    resizeStart = null;
+    isResizing = false;
+    saveSidebarWidth(sidebarWidth);
+  }
+
+  function resetSidebarWidth(): void {
+    sidebarWidth = clampSidebarWidth(DEFAULT_SIDEBAR_W);
+    saveSidebarWidth(sidebarWidth);
+  }
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onWinResize = (): void => {
+      sidebarWidth = clampSidebarWidth(sidebarWidth);
+    };
+    window.addEventListener("resize", onWinResize);
+    return () => window.removeEventListener("resize", onWinResize);
+  });
 
   // Reset accordion & cached breakdowns whenever the result set updates; auto-expand #1
   $effect(() => {
@@ -64,7 +141,7 @@
       loadingBreakdown = new Set();
       if (currentResults.length > 0) {
         expandedSet = new Set([0]);
-        selectedSubtreeByIdx = { 0: 1 };
+        selectedSubtreeByIdx = { 0: null };
         void fetchBreakdownFor(0);
       } else {
         expandedSet = new Set();
@@ -83,7 +160,7 @@
     next.add(idx);
     expandedSet = next;
     if (!(idx in selectedSubtreeByIdx)) {
-      selectedSubtreeByIdx = { ...selectedSubtreeByIdx, [idx]: 1 };
+      selectedSubtreeByIdx = { ...selectedSubtreeByIdx, [idx]: null };
     }
     if (!breakdownByIdx[idx] && !loadingBreakdown.has(idx)) {
       void fetchBreakdownFor(idx);
@@ -236,7 +313,31 @@
   onpointercancel={onWindowPointerUp}
 />
 
-<aside class="flex w-full shrink-0 flex-col border-t border-slate-200 bg-white lg:h-full lg:w-80 lg:border-l lg:border-t-0 lg:pt-[58px] xl:w-96 dark:border-slate-800 dark:bg-slate-900">
+<aside
+  style={`--results-sidebar-w: ${sidebarWidth}px;`}
+  class={`relative flex w-full shrink-0 flex-col border-t border-slate-200 bg-white lg:h-full lg:w-[var(--results-sidebar-w)] lg:border-l lg:border-t-0 lg:pt-[58px] dark:border-slate-800 dark:bg-slate-900 ${isResizing ? "select-none" : ""}`}
+>
+  <!-- Desktop Left-Edge Drag Resize Handle (starts below floating header HUD) -->
+  <div
+    role="separator"
+    aria-orientation="vertical"
+    aria-label={appBridge.tr("sidebar.resize_handle_aria")}
+    title={appBridge.tr("sidebar.resize_handle_aria")}
+    class="group absolute bottom-0 -left-1.5 top-[58px] z-20 hidden w-3 cursor-col-resize items-center justify-center lg:flex"
+    onpointerdown={onResizePointerDown}
+    onpointermove={onResizePointerMove}
+    onpointerup={onResizePointerUp}
+    onpointercancel={onResizePointerUp}
+    ondblclick={resetSidebarWidth}
+  >
+    <div
+      class={`h-12 w-1 rounded-full transition ${
+        isResizing
+          ? "bg-cyan-500 shadow-sm"
+          : "bg-slate-300/80 group-hover:bg-cyan-500 dark:bg-slate-700 dark:group-hover:bg-cyan-400"
+      }`}
+    ></div>
+  </div>
   <!-- Sidebar Header -->
   <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-3 py-2 text-xs dark:border-slate-800">
     <div class="flex items-center gap-2">
@@ -278,7 +379,7 @@
         <button
           type="button"
           class="hidden rounded-md px-1.5 py-0.5 text-sm leading-none text-slate-500 hover:bg-slate-100 hover:text-slate-800 lg:inline-flex dark:hover:bg-slate-800 dark:hover:text-slate-100"
-          aria-label={appBridge.tr("drawer.close_aria")}
+          aria-label={`${appBridge.tr("sidebar.title")}: ${appBridge.tr("drawer.close_aria")}`}
           title={appBridge.tr("drawer.close_aria")}
           onclick={onClose}
         >
@@ -317,7 +418,7 @@
           {@const isExpanded = expandedSet.has(idx)}
           {@const isBeingDragged = activeDragIdx === idx}
           {@const bd = breakdownByIdx[idx] ?? null}
-          {@const selSubRoot = selectedSubtreeByIdx[idx] ?? 1}
+          {@const selSubRoot = selectedSubtreeByIdx[idx] ?? null}
           {@const activeSub =
             bd?.subtrees.find((s) => s.rootNodeId === selSubRoot) ??
             bd?.subtrees[0] ??
@@ -390,6 +491,7 @@
                   compact={true}
                   onSelectSubtree={(id) =>
                     (selectedSubtreeByIdx = { ...selectedSubtreeByIdx, [idx]: id })}
+                  onBackgroundDblClick={() => onOpenModal(idx, selSubRoot)}
                 />
 
                 <!-- Subtree Score Pills (when depth >= 3) -->
@@ -407,7 +509,10 @@
                             : "border-slate-200 bg-slate-50 hover:border-cyan-400 dark:border-slate-800 dark:bg-slate-950"
                         }`}
                         onclick={() =>
-                          (selectedSubtreeByIdx = { ...selectedSubtreeByIdx, [idx]: rootId })}
+                          (selectedSubtreeByIdx = {
+                            ...selectedSubtreeByIdx,
+                            [idx]: selSubRoot === rootId ? null : rootId,
+                          })}
                       >
                         <span class="text-slate-500 dark:text-slate-400">
                           {getNodeRoleLabel(rootId, (k, p) => appBridge.tr(k, p))}
